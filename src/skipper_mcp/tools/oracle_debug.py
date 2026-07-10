@@ -1,0 +1,471 @@
+import atexit
+import json
+import os
+import re
+import select
+import signal
+import subprocess
+import threading
+import time
+import uuid
+
+from skipper_mcp.registry import ToolError
+from skipper_mcp.tools.oracle_view import _sqlplus_path
+
+
+_SYMBOL = re.compile(r"^[A-Za-z_$][A-Za-z0-9_.$@]*$")
+_SESSION_ID = re.compile(r"^[0-9a-f]{12}$")
+_SID_SPID = re.compile(r"SKIPPER_IDS:([0-9]+):([0-9]+)")
+_PROMPT = re.compile(r"\(gdb\)\s*$", re.M)
+_BREAK_HIT = re.compile(r"(?:Breakpoint|Temporary breakpoint)\s+[0-9]+,", re.I)
+
+
+def _positive_int(arguments, name, default, maximum):
+    try:
+        value = int(arguments.get(name, default))
+    except (TypeError, ValueError):
+        raise ToolError("{0} must be an integer".format(name))
+    if value < 1 or value > maximum:
+        raise ToolError("{0} must be between 1 and {1}".format(name, maximum))
+    return value
+
+
+def _process_command(binary, arguments, use_sudo_env):
+    command = [binary] + list(arguments)
+    if os.environ.get(use_sudo_env, "").lower() in ("1", "true", "yes", "on"):
+        command = ["sudo", "-n"] + command
+    return command
+
+
+class _InteractiveProcess(object):
+    def __init__(self, command, label):
+        self.label = label
+        try:
+            self.process = subprocess.Popen(
+                command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                preexec_fn=os.setsid,
+                bufsize=0,
+            )
+        except OSError as exc:
+            raise ToolError("cannot start {0}: {1}".format(label, exc))
+        self._pending = b""
+
+    def write(self, text):
+        if self.process.poll() is not None:
+            raise ToolError("{0} exited with status {1}".format(self.label, self.process.returncode))
+        try:
+            self.process.stdin.write(text.encode("utf-8"))
+            self.process.stdin.flush()
+        except (IOError, OSError) as exc:
+            raise ToolError("cannot write to {0}: {1}".format(self.label, exc))
+
+    def read_until(self, predicate, timeout_seconds, max_output_bytes=1024 * 1024):
+        deadline = time.time() + timeout_seconds
+        data = self._pending
+        self._pending = b""
+        while True:
+            text = data.decode("utf-8", "replace")
+            match = predicate(text)
+            if match:
+                end = match.end() if hasattr(match, "end") else len(data)
+                # Predicates in this module match ASCII, so character and byte
+                # positions are identical up to the marker.
+                self._pending = data[end:]
+                return data[:end].decode("utf-8", "replace")
+            if len(data) > max_output_bytes:
+                raise ToolError("{0} output exceeded {1} bytes".format(self.label, max_output_bytes))
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                raise ToolError("{0} timed out after {1}s".format(self.label, timeout_seconds))
+            ready = select.select([self.process.stdout], [], [], min(remaining, 0.25))[0]
+            if not ready:
+                if self.process.poll() is not None:
+                    tail = data.decode("utf-8", "replace")[-4096:]
+                    raise ToolError("{0} exited with status {1}: {2}".format(
+                        self.label, self.process.returncode, tail))
+                continue
+            chunk = os.read(self.process.stdout.fileno(), 65536)
+            if not chunk:
+                tail = data.decode("utf-8", "replace")[-4096:]
+                raise ToolError("{0} closed its output: {1}".format(self.label, tail))
+            data += chunk
+
+    def terminate(self):
+        if self.process.poll() is None:
+            try:
+                os.killpg(self.process.pid, signal.SIGTERM)
+                self.process.wait(timeout=3)
+            except Exception:
+                try:
+                    os.killpg(self.process.pid, signal.SIGKILL)
+                except Exception:
+                    pass
+
+
+class _DebugSession(object):
+    def __init__(self, session_id, sqlplus, sid, spid):
+        self.session_id = session_id
+        self.sqlplus = sqlplus
+        self.sid = sid
+        self.spid = spid
+        self.gdb = None
+        self.breakpoint = None
+        self.state = "sqlplus_ready"
+        self.lock = threading.RLock()
+        self.created_at = time.time()
+
+    def close(self):
+        with self.lock:
+            if self.gdb is not None:
+                try:
+                    if self.gdb.process.poll() is None:
+                        self.gdb.write("set confirm off\ndetach\nquit\n")
+                except Exception:
+                    pass
+                self.gdb.terminate()
+            try:
+                if self.sqlplus.process.poll() is None:
+                    self.sqlplus.write("exit\n")
+            except Exception:
+                pass
+            self.sqlplus.terminate()
+            self.state = "closed"
+
+
+class _SessionManager(object):
+    def __init__(self):
+        self._sessions = {}
+        self._lock = threading.RLock()
+
+    def add(self, session):
+        with self._lock:
+            self._sessions[session.session_id] = session
+
+    def get(self, session_id):
+        if not isinstance(session_id, str) or not _SESSION_ID.match(session_id):
+            raise ToolError("invalid debug_session_id")
+        with self._lock:
+            session = self._sessions.get(session_id)
+        if session is None:
+            raise ToolError("unknown or closed debug session: {0}".format(session_id))
+        return session
+
+    def remove(self, session_id):
+        with self._lock:
+            return self._sessions.pop(session_id, None)
+
+    def close_all(self):
+        with self._lock:
+            sessions = list(self._sessions.values())
+            self._sessions.clear()
+        for session in sessions:
+            session.close()
+
+
+_MANAGER = _SessionManager()
+atexit.register(_MANAGER.close_all)
+
+
+def _marker_predicate(marker):
+    return lambda text: re.search(re.escape(marker) + r"\s*$", text, re.M)
+
+
+def _gdb_prompt(text):
+    return _PROMPT.search(text)
+
+
+def _gdb_command(session, command, timeout_seconds, max_output_bytes=1024 * 1024):
+    # GDB emits a prompt after every interactive command.  Sending a batch
+    # and waiting for the first prompt leaves subsequent output in the
+    # process buffer, which can make the next operation (notably `continue`)
+    # return before the inferior actually reaches the breakpoint.  Consume
+    # one prompt per line and return the complete transcript.
+    transcript = []
+    for line in command.splitlines():
+        if not line.strip():
+            continue
+        session.gdb.write(line + "\n")
+        transcript.append(session.gdb.read_until(_gdb_prompt, timeout_seconds, max_output_bytes))
+    return "".join(transcript)
+
+
+def start_session(arguments):
+    timeout = _positive_int(arguments, "timeout_seconds", 30, 600)
+    connection = arguments.get("connection", "/ as sysdba")
+    if not isinstance(connection, str) or not connection.strip() or "\n" in connection or "\r" in connection:
+        raise ToolError("connection must be a non-empty single line")
+    command = [_sqlplus_path(), "-s"] + connection.split()
+    sqlplus = _InteractiveProcess(command, "sqlplus")
+    marker = "SKIPPER_READY_{0}".format(uuid.uuid4().hex)
+    initialization = (
+        "whenever sqlerror exit sql.sqlcode\n"
+        "set heading off feedback off pagesize 0 verify off echo off termout off trimspool on\n"
+        "select 'SKIPPER_IDS:' || sys_context('USERENV','SID') || ':' || p.spid "
+        "from v$process p join v$session s on s.paddr=p.addr "
+        "where s.sid=to_number(sys_context('USERENV','SID'));\n"
+        "prompt {0}\n"
+    ).format(marker)
+    try:
+        sqlplus.write(initialization)
+        output = sqlplus.read_until(_marker_predicate(marker), timeout)
+        match = _SID_SPID.search(output)
+        if not match:
+            raise ToolError("SQL*Plus did not return SID/SPID: {0}".format(output[-4096:]))
+        session_id = uuid.uuid4().hex[:12]
+        session = _DebugSession(session_id, sqlplus, int(match.group(1)), int(match.group(2)))
+        _MANAGER.add(session)
+    except Exception:
+        sqlplus.terminate()
+        raise
+    return json.dumps({
+        "debug_session_id": session.session_id,
+        "sid": session.sid,
+        "spid": session.spid,
+        "state": session.state,
+        "next_tool": "oracle_debug_attach",
+    }, indent=2, sort_keys=True)
+
+
+def attach_gdb(arguments):
+    session = _MANAGER.get(arguments.get("debug_session_id"))
+    symbol = arguments.get("breakpoint")
+    if not isinstance(symbol, str) or not _SYMBOL.match(symbol):
+        raise ToolError("breakpoint must be a simple C symbol name")
+    timeout = _positive_int(arguments, "timeout_seconds", 60, 600)
+    with session.lock:
+        if session.gdb is not None:
+            raise ToolError("GDB is already attached to this debug session")
+        gdb_bin = os.environ.get("GDB_BIN", "gdb")
+        oracle_bin = os.environ.get("ORACLE_BIN")
+        gdb_args = ["-q"]
+        if oracle_bin:
+            gdb_args.append(oracle_bin)
+        gdb_args.extend(["-p", str(session.spid)])
+        command = _process_command(gdb_bin, gdb_args, "SKIPPER_GDB_USE_SUDO")
+        gdb = _InteractiveProcess(command, "gdb")
+        session.gdb = gdb
+        try:
+            startup = gdb.read_until(_gdb_prompt, timeout)
+            setup = _gdb_command(
+                session,
+                "set pagination off\nset confirm off\nset print elements 64\nset breakpoint pending on\nbreak {0}".format(symbol),
+                timeout,
+            )
+            if "Breakpoint " not in setup and "breakpoint" not in setup.lower():
+                raise ToolError("GDB did not create breakpoint: {0}".format(setup[-4096:]))
+            session.breakpoint = symbol
+            session.state = "breakpoint_armed_process_stopped"
+        except Exception:
+            session.gdb = None
+            gdb.terminate()
+            raise
+    return json.dumps({
+        "debug_session_id": session.session_id,
+        "sid": session.sid,
+        "spid": session.spid,
+        "breakpoint": symbol,
+        "state": session.state,
+        "message": "GDB attached and breakpoint armed. The Oracle process remains stopped until oracle_debug_trigger.",
+        "gdb_startup_tail": startup[-2048:],
+    }, indent=2, sort_keys=True)
+
+
+def _hard_parse_sql(sql, token):
+    sql = sql.strip()
+    if not sql:
+        raise ToolError("sql must not be empty")
+    if len(sql.encode("utf-8")) > 1024 * 1024:
+        raise ToolError("sql must not exceed 1048576 bytes")
+    while sql.endswith(";"):
+        sql = sql[:-1].rstrip()
+    # A string consisting only of terminators/whitespace is still empty after
+    # normalisation (``;`` is a common SQL*Plus input mistake).  Reject it
+    # before appending the marker so callers get a deterministic ToolError.
+    if not sql:
+        raise ToolError("sql must not be empty")
+    return "{0} /* skipper_hard_parse_{1} */;\n".format(sql, token)
+
+
+def trigger_sql(arguments):
+    session = _MANAGER.get(arguments.get("debug_session_id"))
+    sql = arguments.get("sql")
+    if not isinstance(sql, str):
+        raise ToolError("sql must be a string")
+    timeout = _positive_int(arguments, "timeout_seconds", 120, 3600)
+    with session.lock:
+        if session.gdb is None or session.state not in ("breakpoint_armed_process_stopped", "breakpoint_hit"):
+            raise ToolError("session must have an armed GDB breakpoint before triggering SQL")
+        token = uuid.uuid4().hex
+        statement = _hard_parse_sql(sql, token)
+        session.sqlplus.write(statement)
+        output = _gdb_command(session, "continue", timeout)
+        if not _BREAK_HIT.search(output):
+            session.state = "process_stopped_unknown"
+            raise ToolError("GDB stopped without the expected breakpoint hit: {0}".format(output[-8192:]))
+        session.state = "breakpoint_hit"
+    return json.dumps({
+        "debug_session_id": session.session_id,
+        "breakpoint": session.breakpoint,
+        "hard_parse_token": token,
+        "state": session.state,
+        "gdb_stop": output[-8192:],
+        "next_tool": "oracle_debug_inspect",
+    }, indent=2, sort_keys=True)
+
+
+def _architecture_registers(architecture_output):
+    lowered = architecture_output.lower()
+    if "aarch64" in lowered or "arm64" in lowered:
+        return ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"]
+    if "i386:x86-64" in lowered or "x86-64" in lowered:
+        return ["rdi", "rsi", "rdx", "rcx", "r8", "r9"]
+    return []
+
+
+def inspect_breakpoint(arguments):
+    session = _MANAGER.get(arguments.get("debug_session_id"))
+    timeout = _positive_int(arguments, "timeout_seconds", 30, 600)
+    max_output = _positive_int(arguments, "max_output_bytes", 262144, 4 * 1024 * 1024)
+    with session.lock:
+        if session.gdb is None or session.state != "breakpoint_hit":
+            raise ToolError("GDB must be stopped at the breakpoint before inspection")
+        architecture = _gdb_command(session, "show architecture", timeout)
+        registers = _architecture_registers(architecture)
+        commands = ["bt full", "info args", "info registers"]
+        # Oracle production binaries often lack parameter debug information.
+        # Show ABI argument registers plus conservative pointer/string probes.
+        for register in registers:
+            commands.extend([
+                "p/x ${0}".format(register),
+                "x/gx ${0}".format(register),
+                "x/32bx ${0}".format(register),
+                "x/s ${0}".format(register),
+            ])
+        transcript = _gdb_command(session, "\n".join(commands), timeout, max_output)
+    return json.dumps({
+        "debug_session_id": session.session_id,
+        "breakpoint": session.breakpoint,
+        "state": session.state,
+        "abi_argument_registers": registers,
+        "architecture": architecture,
+        "inspection": transcript,
+        "note": "info args is authoritative when debug symbols exist; register memory probes are best-effort ABI decoding.",
+    }, indent=2, sort_keys=True)
+
+
+def disassemble_function(arguments):
+    session = _MANAGER.get(arguments.get("debug_session_id"))
+    function = arguments.get("function") or session.breakpoint
+    if not isinstance(function, str) or not _SYMBOL.match(function):
+        raise ToolError("function must be a simple C symbol name")
+    timeout = _positive_int(arguments, "timeout_seconds", 30, 600)
+    max_output = _positive_int(arguments, "max_output_bytes", 262144, 4 * 1024 * 1024)
+    flavor = arguments.get("flavor", "intel")
+    if flavor not in ("intel", "att"):
+        raise ToolError("flavor must be intel or att")
+    with session.lock:
+        if session.gdb is None:
+            raise ToolError("GDB is not attached")
+        transcript = _gdb_command(
+            session,
+            "set disassembly-flavor {0}\ndisassemble /r {1}".format(flavor, function),
+            timeout,
+            max_output,
+        )
+    return json.dumps({
+        "debug_session_id": session.session_id,
+        "function": function,
+        "flavor": flavor,
+        "disassembly": transcript,
+    }, indent=2, sort_keys=True)
+
+
+def close_session(arguments):
+    session_id = arguments.get("debug_session_id")
+    session = _MANAGER.get(session_id)
+    _MANAGER.remove(session_id)
+    session.close()
+    return json.dumps({"debug_session_id": session_id, "state": "closed"}, indent=2, sort_keys=True)
+
+
+def register(registry):
+    session_property = {
+        "debug_session_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{12}$",
+            "description": "Identifier returned by oracle_debug_start_session",
+        }
+    }
+    registry.register(
+        "oracle_debug_start_session",
+        "Start a persistent SQL*Plus session and return its Oracle SID and server-process SPID. "
+        "Use this first when tracing an Oracle C function.",
+        {
+            "type": "object",
+            "properties": {
+                "connection": {"type": "string", "default": "/ as sysdba"},
+                "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600, "default": 30},
+            },
+            "additionalProperties": False,
+        },
+        start_session,
+    )
+    attach_properties = dict(session_property)
+    attach_properties.update({
+        "breakpoint": {"type": "string", "pattern": "^[A-Za-z_$][A-Za-z0-9_.$@]*$"},
+        "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600, "default": 60},
+    })
+    registry.register(
+        "oracle_debug_attach",
+        "Attach persistent GDB to the SQL*Plus server SPID and arm a C-symbol breakpoint. "
+        "The process stays stopped to avoid racing the SQL trigger.",
+        {"type": "object", "properties": attach_properties,
+         "required": ["debug_session_id", "breakpoint"], "additionalProperties": False},
+        attach_gdb,
+    )
+    trigger_properties = dict(session_property)
+    trigger_properties.update({
+        "sql": {"type": "string", "description": "SQL to execute with a unique comment, forcing a new text/hash and hard parse"},
+        "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600, "default": 120},
+    })
+    registry.register(
+        "oracle_debug_trigger",
+        "Submit uniquely tagged SQL to the stopped SQL*Plus session, continue GDB, and wait for the breakpoint hit.",
+        {"type": "object", "properties": trigger_properties,
+         "required": ["debug_session_id", "sql"], "additionalProperties": False},
+        trigger_sql,
+    )
+    inspect_properties = dict(session_property)
+    inspect_properties.update({
+        "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600, "default": 30},
+        "max_output_bytes": {"type": "integer", "minimum": 1, "maximum": 4194304, "default": 262144},
+    })
+    registry.register(
+        "oracle_debug_inspect",
+        "At a breakpoint, collect bt full, symbolic arguments, all registers, and best-effort ABI argument decoding.",
+        {"type": "object", "properties": inspect_properties,
+         "required": ["debug_session_id"], "additionalProperties": False},
+        inspect_breakpoint,
+    )
+    disassemble_properties = dict(inspect_properties)
+    disassemble_properties.update({
+        "function": {"type": "string", "pattern": "^[A-Za-z_$][A-Za-z0-9_.$@]*$"},
+        "flavor": {"type": "string", "enum": ["intel", "att"], "default": "intel"},
+    })
+    registry.register(
+        "oracle_debug_disassemble",
+        "Disassemble an Oracle C function with instruction bytes when backtrace or argument semantics need clarification.",
+        {"type": "object", "properties": disassemble_properties,
+         "required": ["debug_session_id"], "additionalProperties": False},
+        disassemble_function,
+    )
+    registry.register(
+        "oracle_debug_close",
+        "Detach GDB, terminate SQL*Plus, and remove a persistent Oracle debug session.",
+        {"type": "object", "properties": session_property,
+         "required": ["debug_session_id"], "additionalProperties": False},
+        close_session,
+    )
