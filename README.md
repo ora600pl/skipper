@@ -368,17 +368,19 @@ a JSON report. If `pid` is omitted, it discovers PMON using `ORACLE_SID`. If
 
 ### Trace an Oracle C function
 
-The persistent debugger workflow uses six tools:
+The persistent debugger workflow separates process control from focused GDB
+investigation:
 
 1. Call `oracle_debug_start_session` to start SQL*Plus and obtain a
    `debug_session_id`, Oracle SID, and server-process SPID.
 2. Call `oracle_debug_attach` with that ID and a breakpoint location such as
    `kksLoadChild` or `kksLoadChild+0x2a`. The server process remains stopped.
 3. Call `oracle_debug_trigger` with SQL that should hit the breakpoint.
-4. Call `oracle_debug_inspect` to collect a backtrace, arguments, registers, and
-   best-effort ABI memory probes.
-5. Optionally call `oracle_debug_disassemble` to inspect a function's assembly.
-6. Always call `oracle_debug_close` to detach GDB and terminate SQL*Plus.
+4. Use one or more investigation tools while GDB is stopped:
+   `oracle_debug_inspect`, `oracle_debug_backtrace`, `oracle_debug_evaluate`,
+   `oracle_debug_set_variable`, `oracle_debug_memory`, or
+   `oracle_debug_disassemble`.
+5. Always call `oracle_debug_close` to detach GDB and terminate SQL*Plus.
 
 Minimal argument examples:
 
@@ -387,9 +389,45 @@ Minimal argument examples:
 {"debug_session_id":"ID_FROM_STEP_1","breakpoint":"kksLoadChild+0x2a"}
 {"debug_session_id":"ID_FROM_STEP_1","sql":"select 1 from dual"}
 {"debug_session_id":"ID_FROM_STEP_1"}
+{"debug_session_id":"ID_FROM_STEP_1","full":false,"max_frames":32}
+{"debug_session_id":"ID_FROM_STEP_1","expression":"$x0","format":"hex"}
 {"debug_session_id":"ID_FROM_STEP_1","function":"kksLoadChild"}
 {"debug_session_id":"ID_FROM_STEP_1"}
 ```
+
+The focused tools map common GDB operations to structured MCP arguments:
+
+| MCP tool | GDB equivalent | Purpose |
+| --- | --- | --- |
+| `oracle_debug_backtrace` | `bt` or `bt full` | Return the call stack, optionally with locals and a frame limit. |
+| `oracle_debug_evaluate` | `p`, `p/x`, and related formats | Evaluate registers, symbols, casts, dereferences, and pointer arithmetic. |
+| `oracle_debug_set_variable` | `set $name = expression` | Preserve a register or calculated pointer in a GDB convenience variable. |
+| `oracle_debug_memory` | `x/nfu address` | Read strings, integers, pointers, raw bytes, or instructions from a chosen address. |
+| `oracle_debug_inspect` | `bt full`, `info args`, `info registers`, and ABI probes | Collect a broad diagnostic snapshot in one call. |
+| `oracle_debug_disassemble` | `disassemble /r function` | Return assembly together with instruction bytes. |
+
+For example, the following calls reproduce an NLS pointer investigation based on
+AArch64 argument registers:
+
+```json
+{"debug_session_id":"ID_FROM_STEP_1","name":"new_nls","expression":"$x0"}
+{"debug_session_id":"ID_FROM_STEP_1","name":"prev_nls","expression":"$x1"}
+{"debug_session_id":"ID_FROM_STEP_1","address":"$new_nls+0xa0","count":1,"unit":"byte","format":"string"}
+{"debug_session_id":"ID_FROM_STEP_1","address":"$prev_nls+0xa0","count":1,"unit":"byte","format":"string"}
+```
+
+These become `set $new_nls = $x0`, `set $prev_nls = $x1`,
+`x/1bs $new_nls+0xa0`, and `x/1bs $prev_nls+0xa0`. Use the optional `frame`
+argument with evaluate, set-variable, or memory calls to select a stack frame
+before resolving its registers and symbols. Evaluation formats are `natural`,
+`hex`, `signed`, `unsigned`, `octal`, `binary`, `address`, `char`, and `float`.
+Memory units are `byte`, `halfword`, `word`, and `giant`; memory formats also
+include `string` and `instruction`.
+
+The interaction tools do not accept raw GDB commands. Expressions are limited to
+a single non-command line, assignments and increment/decrement expressions are
+rejected, and inferior function calls are disabled when GDB attaches. Process
+control remains confined to the lifecycle tools.
 
 `oracle_debug_attach` accepts three deliberately constrained breakpoint forms:
 

@@ -57,7 +57,9 @@ class ServerTest(unittest.TestCase):
             [
                 "focs_vm", "oracle_view_definition", "oracle_structure_from_x",
                 "oracle_debug_start_session", "oracle_debug_attach", "oracle_debug_trigger",
-                "oracle_debug_inspect", "oracle_debug_disassemble", "oracle_debug_close",
+                "oracle_debug_inspect", "oracle_debug_backtrace", "oracle_debug_evaluate",
+                "oracle_debug_set_variable", "oracle_debug_memory", "oracle_debug_disassemble",
+                "oracle_debug_close",
                 "oracle_select",
             ],
         )
@@ -75,6 +77,19 @@ class ServerTest(unittest.TestCase):
                 self.assertIsNotNone(pattern.match(location))
         self.assertIsNone(pattern.match("qerhjFetch;continue"))
         self.assertIn("symbol+offset", attach["description"])
+
+    def test_debug_interaction_tools_advertise_structured_gdb_operations(self):
+        server = McpServer(None)
+        listed = server.dispatch({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        tools = {tool["name"]: tool for tool in listed["result"]["tools"]}
+        memory = tools["oracle_debug_memory"]
+        self.assertEqual(
+            memory["inputSchema"]["properties"]["format"]["enum"],
+            ["hex", "signed", "unsigned", "octal", "binary", "address", "char", "float", "string", "instruction"],
+        )
+        self.assertIn("x/1bs", memory["description"])
+        self.assertIn("convenience variable", tools["oracle_debug_set_variable"]["description"])
+        self.assertIn("backtrace", tools["oracle_debug_backtrace"]["description"].lower())
 
     def test_newline_transport(self):
         source = io.BytesIO(b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n')

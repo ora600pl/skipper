@@ -18,13 +18,55 @@ _OFFSET_PATTERN = r"(?:0[xX][0-9A-Fa-f]+|[0-9]+)"
 _BREAKPOINT_PATTERN = (
     r"^(?:{0}(?:\+{1})?|0[xX][0-9A-Fa-f]+)$".format(_SYMBOL_PATTERN, _OFFSET_PATTERN)
 )
+_GDB_EXPRESSION_PATTERN = r"^[A-Za-z0-9_$@.+\-*/%&|^~!<>=?:(),\[\]{} \t]+$"
+_CONVENIENCE_VARIABLE_PATTERN = r"^\$?[A-Za-z_][A-Za-z0-9_]*$"
 _SYMBOL = re.compile(r"^{0}$".format(_SYMBOL_PATTERN))
 _BREAKPOINT = re.compile(_BREAKPOINT_PATTERN)
+_GDB_EXPRESSION = re.compile(_GDB_EXPRESSION_PATTERN)
+_GDB_ASSIGNMENT = re.compile(r"(?<![=!<>])=(?!=)")
+_CONVENIENCE_VARIABLE = re.compile(_CONVENIENCE_VARIABLE_PATTERN)
+_GDB_REGISTER_VARIABLE = re.compile(
+    r"^(?:pc|sp|fp|lr|cpsr|eflags|rflags|"
+    r"x(?:[0-9]|[12][0-9]|30)|w(?:[0-9]|[12][0-9]|30)|"
+    r"v(?:[0-9]|[12][0-9]|3[01])|q(?:[0-9]|[12][0-9]|3[01])|"
+    r"r(?:[abcd]x|[sd]i|[sb]p|ip|[89]|1[0-5]))$",
+    re.IGNORECASE,
+)
 _SESSION_ID = re.compile(r"^[0-9a-f]{12}$")
 _SID_SPID = re.compile(r"SKIPPER_IDS:([0-9]+):([0-9]+)")
 _PROMPT = re.compile(r"\(gdb\)\s*$", re.M)
 _BREAK_CREATED = re.compile(r"\bBreakpoint\s+[0-9]+\b", re.I)
 _BREAK_HIT = re.compile(r"(?:Breakpoint|Temporary breakpoint)\s+[0-9]+,", re.I)
+
+_PRINT_FORMATS = {
+    "natural": "",
+    "hex": "x",
+    "signed": "d",
+    "unsigned": "u",
+    "octal": "o",
+    "binary": "t",
+    "address": "a",
+    "char": "c",
+    "float": "f",
+}
+_MEMORY_FORMATS = {
+    "hex": "x",
+    "signed": "d",
+    "unsigned": "u",
+    "octal": "o",
+    "binary": "t",
+    "address": "a",
+    "char": "c",
+    "float": "f",
+    "string": "s",
+    "instruction": "i",
+}
+_MEMORY_UNITS = {"byte": "b", "halfword": "h", "word": "w", "giant": "g"}
+_STOPPED_STATES = (
+    "breakpoint_armed_process_stopped",
+    "breakpoint_hit",
+    "process_stopped_unknown",
+)
 
 
 def _positive_int(arguments, name, default, maximum):
@@ -209,6 +251,115 @@ def _breakpoint_command(location):
     return "break *{0}".format(location)
 
 
+def _gdb_expression(value, name="expression"):
+    if not isinstance(value, str):
+        raise ToolError("{0} must be a string".format(name))
+    value = value.strip()
+    if not value:
+        raise ToolError("{0} must not be empty".format(name))
+    if len(value.encode("utf-8")) > 512:
+        raise ToolError("{0} must not exceed 512 bytes".format(name))
+    if not _GDB_EXPRESSION.match(value):
+        raise ToolError("{0} contains unsupported GDB expression characters".format(name))
+    if _GDB_ASSIGNMENT.search(value) or "++" in value or "--" in value:
+        raise ToolError("{0} must not modify the stopped process".format(name))
+    return value
+
+
+def _optional_frame(arguments):
+    if "frame" not in arguments:
+        return None
+    if isinstance(arguments["frame"], bool):
+        raise ToolError("frame must be an integer")
+    try:
+        frame = int(arguments["frame"])
+    except (TypeError, ValueError):
+        raise ToolError("frame must be an integer")
+    if frame < 0 or frame > 4096:
+        raise ToolError("frame must be between 0 and 4096")
+    return frame
+
+
+def _with_frame(command, frame):
+    if frame is None:
+        return command
+    return "frame {0}\n{1}".format(frame, command)
+
+
+def _backtrace_command(full=False, max_frames=None):
+    if not isinstance(full, bool):
+        raise ToolError("full must be a boolean")
+    command = "backtrace full" if full else "backtrace"
+    if max_frames is not None:
+        if isinstance(max_frames, bool):
+            raise ToolError("max_frames must be an integer")
+        try:
+            max_frames = int(max_frames)
+        except (TypeError, ValueError):
+            raise ToolError("max_frames must be an integer")
+        if max_frames < 1 or max_frames > 4096:
+            raise ToolError("max_frames must be between 1 and 4096")
+        command += " {0}".format(max_frames)
+    return command
+
+
+def _evaluate_command(expression, output_format="natural"):
+    expression = _gdb_expression(expression)
+    suffix = _PRINT_FORMATS.get(output_format)
+    if suffix is None:
+        raise ToolError("format must be one of: {0}".format(", ".join(sorted(_PRINT_FORMATS))))
+    return "print{0} {1}".format("/" + suffix if suffix else "", expression)
+
+
+def _set_variable_command(name, expression):
+    if not isinstance(name, str) or not _CONVENIENCE_VARIABLE.match(name):
+        raise ToolError("name must be a GDB convenience variable such as $new_nls")
+    name = name if name.startswith("$") else "$" + name
+    if _GDB_REGISTER_VARIABLE.match(name[1:]):
+        raise ToolError("name must be a GDB convenience variable, not a register")
+    expression = _gdb_expression(expression)
+    return name, "set {0} = {1}".format(name, expression)
+
+
+def _memory_command(address, count=1, output_format="hex", unit="byte"):
+    address = _gdb_expression(address, "address")
+    if isinstance(count, bool):
+        raise ToolError("count must be an integer")
+    try:
+        count = int(count)
+    except (TypeError, ValueError):
+        raise ToolError("count must be an integer")
+    if count < 1 or count > 65536:
+        raise ToolError("count must be between 1 and 65536")
+    format_letter = _MEMORY_FORMATS.get(output_format)
+    if format_letter is None:
+        raise ToolError("format must be one of: {0}".format(", ".join(sorted(_MEMORY_FORMATS))))
+    unit_letter = _MEMORY_UNITS.get(unit)
+    if unit_letter is None:
+        raise ToolError("unit must be one of: {0}".format(", ".join(sorted(_MEMORY_UNITS))))
+    return "x/{0}{1}{2} {3}".format(count, unit_letter, format_letter, address)
+
+
+def _require_stopped_gdb(session):
+    if session.gdb is None:
+        raise ToolError("GDB is not attached")
+    if session.state not in _STOPPED_STATES:
+        raise ToolError("GDB must be attached with the Oracle process stopped")
+
+
+def _run_inspection_command(session, command, frame, timeout_seconds, max_output_bytes):
+    _require_stopped_gdb(session)
+    transcript = ""
+    if frame is not None:
+        selected = _gdb_command(
+            session, "frame {0}".format(frame), timeout_seconds, max_output_bytes
+        )
+        if re.search(r"(?:No frame at level|Invalid frame|No stack)", selected, re.I):
+            raise ToolError("GDB could not select frame {0}: {1}".format(frame, selected[-2048:]))
+        transcript += selected
+    return transcript + _gdb_command(session, command, timeout_seconds, max_output_bytes)
+
+
 def start_session(arguments):
     timeout = _positive_int(arguments, "timeout_seconds", 30, 600)
     connection = arguments.get("connection", "/ as sysdba")
@@ -268,6 +419,7 @@ def attach_gdb(arguments):
             setup = _gdb_command(
                 session,
                 "set pagination off\nset confirm off\nset print elements 64\n"
+                "set may-call-functions off\n"
                 "set breakpoint pending on\n{0}".format(breakpoint_command),
                 timeout,
             )
@@ -373,6 +525,91 @@ def inspect_breakpoint(arguments):
     }, indent=2, sort_keys=True)
 
 
+def backtrace(arguments):
+    session = _MANAGER.get(arguments.get("debug_session_id"))
+    command = _backtrace_command(arguments.get("full", False), arguments.get("max_frames"))
+    timeout = _positive_int(arguments, "timeout_seconds", 30, 600)
+    max_output = _positive_int(arguments, "max_output_bytes", 262144, 4 * 1024 * 1024)
+    with session.lock:
+        transcript = _run_inspection_command(session, command, None, timeout, max_output)
+    return json.dumps({
+        "debug_session_id": session.session_id,
+        "breakpoint": session.breakpoint,
+        "state": session.state,
+        "command": command,
+        "backtrace": transcript,
+    }, indent=2, sort_keys=True)
+
+
+def evaluate_expression(arguments):
+    session = _MANAGER.get(arguments.get("debug_session_id"))
+    expression = _gdb_expression(arguments.get("expression"))
+    output_format = arguments.get("format", "natural")
+    frame = _optional_frame(arguments)
+    operation = _evaluate_command(expression, output_format)
+    command = _with_frame(operation, frame)
+    timeout = _positive_int(arguments, "timeout_seconds", 30, 600)
+    max_output = _positive_int(arguments, "max_output_bytes", 262144, 4 * 1024 * 1024)
+    with session.lock:
+        transcript = _run_inspection_command(session, operation, frame, timeout, max_output)
+    return json.dumps({
+        "debug_session_id": session.session_id,
+        "breakpoint": session.breakpoint,
+        "state": session.state,
+        "expression": expression,
+        "format": output_format,
+        "command": command,
+        "value": transcript,
+    }, indent=2, sort_keys=True)
+
+
+def set_convenience_variable(arguments):
+    session = _MANAGER.get(arguments.get("debug_session_id"))
+    expression = _gdb_expression(arguments.get("expression"))
+    name, assignment = _set_variable_command(arguments.get("name"), expression)
+    frame = _optional_frame(arguments)
+    command = _with_frame(assignment, frame)
+    timeout = _positive_int(arguments, "timeout_seconds", 30, 600)
+    max_output = _positive_int(arguments, "max_output_bytes", 262144, 4 * 1024 * 1024)
+    with session.lock:
+        transcript = _run_inspection_command(session, assignment, frame, timeout, max_output)
+    return json.dumps({
+        "debug_session_id": session.session_id,
+        "breakpoint": session.breakpoint,
+        "state": session.state,
+        "variable": name,
+        "expression": expression,
+        "command": command,
+        "result": transcript,
+    }, indent=2, sort_keys=True)
+
+
+def examine_memory(arguments):
+    session = _MANAGER.get(arguments.get("debug_session_id"))
+    address = _gdb_expression(arguments.get("address"), "address")
+    count = arguments.get("count", 1)
+    output_format = arguments.get("format", "hex")
+    unit = arguments.get("unit", "byte")
+    memory_command = _memory_command(address, count, output_format, unit)
+    frame = _optional_frame(arguments)
+    command = _with_frame(memory_command, frame)
+    timeout = _positive_int(arguments, "timeout_seconds", 30, 600)
+    max_output = _positive_int(arguments, "max_output_bytes", 262144, 4 * 1024 * 1024)
+    with session.lock:
+        transcript = _run_inspection_command(session, memory_command, frame, timeout, max_output)
+    return json.dumps({
+        "debug_session_id": session.session_id,
+        "breakpoint": session.breakpoint,
+        "state": session.state,
+        "address": address,
+        "count": int(count),
+        "format": output_format,
+        "unit": unit,
+        "command": command,
+        "memory": transcript,
+    }, indent=2, sort_keys=True)
+
+
 def disassemble_function(arguments):
     session = _MANAGER.get(arguments.get("debug_session_id"))
     function = arguments.get("function") or session.breakpoint
@@ -474,6 +711,75 @@ def register(registry):
         {"type": "object", "properties": inspect_properties,
          "required": ["debug_session_id"], "additionalProperties": False},
         inspect_breakpoint,
+    )
+    backtrace_properties = dict(inspect_properties)
+    backtrace_properties.update({
+        "full": {"type": "boolean", "default": False,
+                 "description": "Include local variables for every stack frame"},
+        "max_frames": {"type": "integer", "minimum": 1, "maximum": 4096,
+                       "description": "Optional maximum number of frames"},
+    })
+    registry.register(
+        "oracle_debug_backtrace",
+        "Return a focused GDB backtrace from the stopped Oracle process. Use full=true to include locals.",
+        {"type": "object", "properties": backtrace_properties,
+         "required": ["debug_session_id"], "additionalProperties": False},
+        backtrace,
+    )
+    interaction_properties = dict(inspect_properties)
+    interaction_properties.update({
+        "frame": {"type": "integer", "minimum": 0, "maximum": 4096,
+                  "description": "Optional stack frame to select before evaluating the operation"},
+    })
+    expression_schema = {
+        "type": "string",
+        "pattern": _GDB_EXPRESSION_PATTERN,
+        "maxLength": 512,
+        "description": "Single-line, non-command GDB expression such as $x0, $sp+0x20, or *(unsigned long*)$x1",
+    }
+    evaluate_properties = dict(interaction_properties)
+    evaluate_properties.update({
+        "expression": expression_schema,
+        "format": {"type": "string", "enum": list(_PRINT_FORMATS), "default": "natural"},
+    })
+    registry.register(
+        "oracle_debug_evaluate",
+        "Evaluate a read-only GDB expression in the stopped process, optionally in a selected stack frame. "
+        "Supports registers, convenience variables, symbols, casts, dereferences, and pointer arithmetic.",
+        {"type": "object", "properties": evaluate_properties,
+         "required": ["debug_session_id", "expression"], "additionalProperties": False},
+        evaluate_expression,
+    )
+    variable_properties = dict(interaction_properties)
+    variable_properties.update({
+        "name": {"type": "string", "pattern": _CONVENIENCE_VARIABLE_PATTERN,
+                 "description": "Convenience variable name, with or without $, for example $new_nls"},
+        "expression": expression_schema,
+    })
+    registry.register(
+        "oracle_debug_set_variable",
+        "Save a register, pointer, or expression in a GDB convenience variable for later investigation; "
+        "for example name=$new_nls and expression=$x0.",
+        {"type": "object", "properties": variable_properties,
+         "required": ["debug_session_id", "name", "expression"], "additionalProperties": False},
+        set_convenience_variable,
+    )
+    memory_properties = dict(interaction_properties)
+    memory_properties.update({
+        "address": dict(expression_schema, description=(
+            "Address expression such as $new_nls+0xa0, $sp, or 0xffff83573190"
+        )),
+        "count": {"type": "integer", "minimum": 1, "maximum": 65536, "default": 1},
+        "format": {"type": "string", "enum": list(_MEMORY_FORMATS), "default": "hex"},
+        "unit": {"type": "string", "enum": list(_MEMORY_UNITS), "default": "byte"},
+    })
+    registry.register(
+        "oracle_debug_memory",
+        "Examine memory in the stopped Oracle process using GDB x/nfu semantics. Select string+byte "
+        "for x/1bs-style NLS strings, giant+hex for pointers, or instruction for code.",
+        {"type": "object", "properties": memory_properties,
+         "required": ["debug_session_id", "address"], "additionalProperties": False},
+        examine_memory,
     )
     disassemble_properties = dict(inspect_properties)
     disassemble_properties.update({
