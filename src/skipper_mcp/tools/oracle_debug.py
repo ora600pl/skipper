@@ -13,10 +13,17 @@ from skipper_mcp.registry import ToolError
 from skipper_mcp.tools.oracle_view import _sqlplus_path
 
 
-_SYMBOL = re.compile(r"^[A-Za-z_$][A-Za-z0-9_.$@]*$")
+_SYMBOL_PATTERN = r"[A-Za-z_$][A-Za-z0-9_.$@]*"
+_OFFSET_PATTERN = r"(?:0[xX][0-9A-Fa-f]+|[0-9]+)"
+_BREAKPOINT_PATTERN = (
+    r"^(?:{0}(?:\+{1})?|0[xX][0-9A-Fa-f]+)$".format(_SYMBOL_PATTERN, _OFFSET_PATTERN)
+)
+_SYMBOL = re.compile(r"^{0}$".format(_SYMBOL_PATTERN))
+_BREAKPOINT = re.compile(_BREAKPOINT_PATTERN)
 _SESSION_ID = re.compile(r"^[0-9a-f]{12}$")
 _SID_SPID = re.compile(r"SKIPPER_IDS:([0-9]+):([0-9]+)")
 _PROMPT = re.compile(r"\(gdb\)\s*$", re.M)
+_BREAK_CREATED = re.compile(r"\bBreakpoint\s+[0-9]+\b", re.I)
 _BREAK_HIT = re.compile(r"(?:Breakpoint|Temporary breakpoint)\s+[0-9]+,", re.I)
 
 
@@ -192,6 +199,16 @@ def _gdb_command(session, command, timeout_seconds, max_output_bytes=1024 * 1024
     return "".join(transcript)
 
 
+def _breakpoint_command(location):
+    if not isinstance(location, str) or not _BREAKPOINT.match(location):
+        raise ToolError(
+            "breakpoint must be a C symbol, symbol+offset, or absolute hexadecimal address"
+        )
+    if _SYMBOL.match(location):
+        return "break {0}".format(location)
+    return "break *{0}".format(location)
+
+
 def start_session(arguments):
     timeout = _positive_int(arguments, "timeout_seconds", 30, 600)
     connection = arguments.get("connection", "/ as sysdba")
@@ -231,9 +248,8 @@ def start_session(arguments):
 
 def attach_gdb(arguments):
     session = _MANAGER.get(arguments.get("debug_session_id"))
-    symbol = arguments.get("breakpoint")
-    if not isinstance(symbol, str) or not _SYMBOL.match(symbol):
-        raise ToolError("breakpoint must be a simple C symbol name")
+    breakpoint = arguments.get("breakpoint")
+    breakpoint_command = _breakpoint_command(breakpoint)
     timeout = _positive_int(arguments, "timeout_seconds", 60, 600)
     with session.lock:
         if session.gdb is not None:
@@ -251,12 +267,13 @@ def attach_gdb(arguments):
             startup = gdb.read_until(_gdb_prompt, timeout)
             setup = _gdb_command(
                 session,
-                "set pagination off\nset confirm off\nset print elements 64\nset breakpoint pending on\nbreak {0}".format(symbol),
+                "set pagination off\nset confirm off\nset print elements 64\n"
+                "set breakpoint pending on\n{0}".format(breakpoint_command),
                 timeout,
             )
-            if "Breakpoint " not in setup and "breakpoint" not in setup.lower():
+            if not _BREAK_CREATED.search(setup):
                 raise ToolError("GDB did not create breakpoint: {0}".format(setup[-4096:]))
-            session.breakpoint = symbol
+            session.breakpoint = breakpoint
             session.state = "breakpoint_armed_process_stopped"
         except Exception:
             session.gdb = None
@@ -266,7 +283,7 @@ def attach_gdb(arguments):
         "debug_session_id": session.session_id,
         "sid": session.sid,
         "spid": session.spid,
-        "breakpoint": symbol,
+        "breakpoint": breakpoint,
         "state": session.state,
         "message": "GDB attached and breakpoint armed. The Oracle process remains stopped until oracle_debug_trigger.",
         "gdb_startup_tail": startup[-2048:],
@@ -415,13 +432,21 @@ def register(registry):
     )
     attach_properties = dict(session_property)
     attach_properties.update({
-        "breakpoint": {"type": "string", "pattern": "^[A-Za-z_$][A-Za-z0-9_.$@]*$"},
+        "breakpoint": {
+            "type": "string",
+            "pattern": _BREAKPOINT_PATTERN,
+            "description": (
+                "GDB location: C symbol, symbol plus a decimal/hex offset "
+                "(for example kksLoadChild+0x2a), or an absolute hex address"
+            ),
+        },
         "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600, "default": 60},
     })
     registry.register(
         "oracle_debug_attach",
-        "Attach persistent GDB to the SQL*Plus server SPID and arm a C-symbol breakpoint. "
-        "The process stays stopped to avoid racing the SQL trigger.",
+        "Attach persistent GDB to the SQL*Plus server SPID and arm a breakpoint at a C symbol, "
+        "symbol+offset instruction, or absolute address. The process stays stopped to avoid "
+        "racing the SQL trigger.",
         {"type": "object", "properties": attach_properties,
          "required": ["debug_session_id", "breakpoint"], "additionalProperties": False},
         attach_gdb,

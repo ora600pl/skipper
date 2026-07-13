@@ -1,5 +1,6 @@
 import io
 import json
+import re
 import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -60,6 +61,20 @@ class ServerTest(unittest.TestCase):
                 "oracle_select",
             ],
         )
+
+    def test_debug_attach_schema_advertises_instruction_breakpoints(self):
+        server = McpServer(None)
+        listed = server.dispatch({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        attach = next(
+            tool for tool in listed["result"]["tools"] if tool["name"] == "oracle_debug_attach"
+        )
+        breakpoint_schema = attach["inputSchema"]["properties"]["breakpoint"]
+        pattern = re.compile(breakpoint_schema["pattern"])
+        for location in ("lxhlinfo", "qerhjFetch+0x12a", "qerhjFetch+298", "0x1234abcd"):
+            with self.subTest(location=location):
+                self.assertIsNotNone(pattern.match(location))
+        self.assertIsNone(pattern.match("qerhjFetch;continue"))
+        self.assertIn("symbol+offset", attach["description"])
 
     def test_newline_transport(self):
         source = io.BytesIO(b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n')

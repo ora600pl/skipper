@@ -372,8 +372,8 @@ The persistent debugger workflow uses six tools:
 
 1. Call `oracle_debug_start_session` to start SQL*Plus and obtain a
    `debug_session_id`, Oracle SID, and server-process SPID.
-2. Call `oracle_debug_attach` with that ID and a breakpoint symbol such as
-   `kksLoadChild`. The server process remains stopped.
+2. Call `oracle_debug_attach` with that ID and a breakpoint location such as
+   `kksLoadChild` or `kksLoadChild+0x2a`. The server process remains stopped.
 3. Call `oracle_debug_trigger` with SQL that should hit the breakpoint.
 4. Call `oracle_debug_inspect` to collect a backtrace, arguments, registers, and
    best-effort ABI memory probes.
@@ -384,12 +384,28 @@ Minimal argument examples:
 
 ```json
 {"connection":"/ as sysdba"}
-{"debug_session_id":"ID_FROM_STEP_1","breakpoint":"kksLoadChild"}
+{"debug_session_id":"ID_FROM_STEP_1","breakpoint":"kksLoadChild+0x2a"}
 {"debug_session_id":"ID_FROM_STEP_1","sql":"select 1 from dual"}
 {"debug_session_id":"ID_FROM_STEP_1"}
 {"debug_session_id":"ID_FROM_STEP_1","function":"kksLoadChild"}
 {"debug_session_id":"ID_FROM_STEP_1"}
 ```
+
+`oracle_debug_attach` accepts three deliberately constrained breakpoint forms:
+
+| Form | Example | GDB behavior |
+| --- | --- | --- |
+| C symbol | `kksLoadChild` | Break at the function entry point. |
+| Symbol plus offset | `kksLoadChild+0x2a` or `kksLoadChild+42` | Break at the exact instruction address resolved from the loaded symbol. |
+| Absolute hexadecimal address | `0x000000001234abcd` | Break at that exact virtual address in the attached process. |
+
+Offsets are non-negative and may be decimal or hexadecimal. Use an offset that
+points to an instruction boundary; for example, the address immediately after a
+`call` instruction can be used to inspect its return value. GDB resolves symbolic
+locations after attaching, so `symbol+offset` continues to work when the Oracle
+image is relocated by ASLR. Absolute addresses are process-specific. Arbitrary
+GDB expressions are intentionally rejected to keep MCP input from becoming a GDB
+command channel.
 
 ## Configuration reference
 
