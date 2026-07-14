@@ -116,6 +116,7 @@ explicit `PYTHONPATH`:
 ```bash
 cd /home/oracle/skipper
 PYTHONPATH=src /usr/bin/python3.12 -m unittest discover -s tests -v
+/usr/bin/python3.12 -m unittest discover -s tools/rico2 -p 'test_*.py' -v
 /usr/bin/python3.12 bin/skipper-mcp --version
 /usr/bin/python3.12 bin/skipper-mcp --help
 ```
@@ -290,6 +291,62 @@ curl -sS http://127.0.0.1:6751/mcp \
 
 The MCP `tools/list` response is the authoritative description of every argument.
 The most common workflows are summarized below.
+
+### Inspect and edit Oracle blocks with RICO2
+
+Call `rico2` with a RICO2 listfile and either one command or an ordered command
+array. Every command in an array runs in the same isolated session, so location,
+offset, edit mode, the current block buffer, and its undo snapshot are preserved:
+
+```json
+{
+  "listfile": "/home/oracle/rico2-listfile.txt",
+  "commands": [
+    "set dba 7,120",
+    "show",
+    "map",
+    "print kdbh",
+    "print *kdbr[0]",
+    "examine /rncc",
+    "verify"
+  ]
+}
+```
+
+The adapter accepts the complete interactive command set: `INFO`, `SHOW`,
+`SET`, `DUMP`/`D`, `MAP`, `PRINT`/`P`, `EXAMINE`/`X`, `FIND`, `SELECT`,
+`MODIFY`/`ASSIGN`, `SUM`/`CHECKSUM`, `VERIFY`, `COPY`, `UNDO`,
+`REVERT`/`DUPA`, `SAVE`, `HELP`, and `EXIT`/`QUIT`. See
+[`tools/rico2/README.md`](tools/rico2/README.md) for syntax and block structure
+details.
+
+`MODIFY` and `ASSIGN` require `"confirm_modifications": true`; this replaces the
+interactive `Y/N` prompt. Commands that immediately write a data file (`SAVE`,
+`COPY`, `REVERT`, and `DUPA`) additionally require
+`"allow_disk_writes": true`. RICO2 still requires `SET MODE EDIT` where the
+underlying command requires it. Both confirmations default to false.
+
+```json
+{
+  "listfile": "/home/oracle/rico2-listfile.txt",
+  "commands": [
+    "set dba 7,120",
+    "set offset 100",
+    "modify -h deadbeef",
+    "set mode edit",
+    "sum apply",
+    "verify",
+    "save"
+  ],
+  "confirm_modifications": true,
+  "allow_disk_writes": true
+}
+```
+
+RICO2 writes raw Oracle data-file blocks and does not coordinate with a running
+database. Use write commands only on verified backups or isolated laboratory
+copies. A fresh RICO2 session is created for every MCP call; put dependent
+commands in one array.
 
 ### Run a read-only Oracle query
 

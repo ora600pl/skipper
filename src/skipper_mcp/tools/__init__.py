@@ -3,6 +3,7 @@ from .oracle_view import register as register_oracle_view
 from .oracle_structure import register as register_oracle_structure
 from .oracle_debug import register as register_oracle_debug
 from .oracle_select import register as register_oracle_select
+from .rico2 import register as register_rico2
 
 
 def register_all(registry):
@@ -11,3 +12,4 @@ def register_all(registry):
     register_oracle_structure(registry)
     register_oracle_debug(registry)
     register_oracle_select(registry)
+    register_rico2(registry)

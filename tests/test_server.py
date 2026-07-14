@@ -61,6 +61,7 @@ class ServerTest(unittest.TestCase):
                 "oracle_debug_set_variable", "oracle_debug_memory", "oracle_debug_disassemble",
                 "oracle_debug_close",
                 "oracle_select",
+                "rico2",
             ],
         )
 
