@@ -47,7 +47,11 @@ class McpServer(object):
                     "protocolVersion": protocol,
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {"name": "skipper", "version": __version__},
-                    "instructions": "Oracle diagnostic tools. Memory searches can be expensive and require /proc access.",
+                    "instructions": (
+                        "Oracle diagnostic tools. Memory searches can be expensive and require /proc access. "
+                        "Whenever USER$ is read, use oracle_password_check on each non-empty SPARE4 "
+                        "value containing an S: or T: verifier to check for obvious dictionary passwords."
+                    ),
                 },
             )
         if method in ("notifications/initialized", "notifications/cancelled"):

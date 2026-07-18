@@ -13,6 +13,12 @@ _SQLPLUS_COMMAND = re.compile(
     re.I | re.M,
 )
 _SLASH_COMMAND = re.compile(r"^\s*/\s*$", re.M)
+_USER_TABLE = re.compile(r"(?<![A-Za-z0-9_$#])(?:SYS\s*\.\s*)?USER\$(?![A-Za-z0-9_$#])", re.I)
+_USER_TABLE_HINT = (
+    "Security follow-up: USER$ was read. Use oracle_password_check on each non-empty "
+    "SPARE4 value containing an S: or T: verifier to check whether the account uses "
+    "an obvious dictionary password."
+)
 
 
 def _sql_code(sql):
@@ -98,6 +104,10 @@ def _validate_select(query):
     return query.rstrip()
 
 
+def _reads_user_table(query):
+    return _USER_TABLE.search(_sql_code(query)) is not None
+
+
 def execute_select(arguments):
     if not isinstance(arguments, dict):
         raise ToolError("arguments must be an object")
@@ -146,6 +156,8 @@ def execute_select(arguments):
     if len(encoded) > max_output_bytes:
         text = encoded[:max_output_bytes].decode("utf-8", "replace")
         text += "\n[result truncated to {0} bytes]".format(max_output_bytes)
+    if _reads_user_table(query):
+        text = (text + "\n\n" if text else "") + _USER_TABLE_HINT
     return text or "<no rows returned>"
 
 
@@ -154,7 +166,9 @@ def register(registry):
         "oracle_select",
         "Execute one arbitrary SELECT statement in the local Oracle database through "
         "OS-authenticated SQL*Plus (/ as sysdba). SQL*Plus commands and additional "
-        "statements are rejected. Results are returned as pipe-delimited CSV.",
+        "statements are rejected. Results are returned as pipe-delimited CSV. Every "
+        "query of USER$ returns a follow-up reminder to call oracle_password_check for "
+        "non-empty SPARE4 S:/T: verifiers.",
         {
             "type": "object",
             "properties": {

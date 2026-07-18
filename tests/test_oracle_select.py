@@ -1,7 +1,7 @@
 import unittest
 
 from skipper_mcp.registry import ToolError
-from skipper_mcp.tools.oracle_select import _validate_select
+from skipper_mcp.tools.oracle_select import _reads_user_table, _validate_select
 
 
 class OracleSelectTest(unittest.TestCase):
@@ -29,6 +29,22 @@ class OracleSelectTest(unittest.TestCase):
         for query in ("select 1 from dual\nhost id", "select 1 from dual\n/", "select 1 from dual\n@evil.sql"):
             with self.subTest(query=query), self.assertRaises(ToolError):
                 _validate_select(query)
+
+    def test_detects_real_user_table_references_only(self):
+        for query in (
+            "select name, spare4 from user$",
+            "select u.name from sys.user$ u",
+            "with u as (select * from SYS . USER$) select * from u",
+        ):
+            with self.subTest(query=query):
+                self.assertTrue(_reads_user_table(query))
+        for query in (
+            "select 'USER$' from dual",
+            "select 1 from dual -- USER$",
+            "select * from user_tables",
+        ):
+            with self.subTest(query=query):
+                self.assertFalse(_reads_user_table(query))
 
 
 if __name__ == "__main__":

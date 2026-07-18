@@ -121,7 +121,41 @@ PYTHONPATH=src /usr/bin/python3.12 -m unittest discover -s tests -v
 /usr/bin/python3.12 bin/skipper-mcp --help
 ```
 
-### 6. Configure the Oracle environment
+### 6. Provide the password dictionary manually
+
+The production password dictionary is deliberately not included in the
+repository. Provide it manually as this exact file:
+
+```text
+/home/oracle/skipper/dict.txt
+```
+
+The file must be named `dict.txt`, live in the Skipper repository root,
+and contain one password candidate per UTF-8 line. It is ignored by Git so that
+a locally maintained dictionary is not committed accidentally.
+
+A small example dictionary is currently included at:
+
+```text
+/home/oracle/skipper/data/dict.example.txt
+```
+
+It contains only `test`, `hr`, `dupa`, `abc123`, `oracle`, `Oracle+`, and
+`Oracle+1`. If `/home/oracle/skipper/dict.txt` is not supplied, the
+`oracle_password_check` tool automatically uses **only this example file**. A
+no-match result from that fallback therefore does not mean that a password is
+strong.
+
+For a minimal local dictionary based on the example, copy it manually and then
+extend it:
+
+```bash
+cd /home/oracle/skipper
+cp data/dict.example.txt dict.txt
+chmod 0600 dict.txt
+```
+
+### 7. Configure the Oracle environment
 
 The service does not read the `oracle` user's shell profile. Copy the supplied
 environment file and edit it for the local instance:
@@ -149,7 +183,7 @@ echo 'select instance_name, status from v$instance; exit' | "$ORACLE_HOME/bin/sq
 The service account must belong to the Oracle OS groups that permit
 `sqlplus / as sysdba`.
 
-### 7. Grant narrowly scoped process-memory access
+### 8. Grant narrowly scoped process-memory access
 
 The supplied systemd unit sets `SKIPPER_FOCS_USE_SUDO=true`, causing memory scans
 to run through non-interactive `sudo -n`. Grant access only to the scanner rather
@@ -178,7 +212,7 @@ SKIPPER_GDB_USE_SUDO=true
 Process tracing may also be restricted by Linux ptrace policy or service
 hardening. Keep these permissions limited to a controlled host.
 
-### 8. Install and start the systemd service
+### 9. Install and start the systemd service
 
 The included unit expects `/home/oracle/skipper`, user `oracle`, group `oinstall`,
 Python 3.12, and TCP port 6751:
@@ -362,6 +396,29 @@ Call `oracle_select` with one `SELECT` statement or a query beginning with
 The tool connects with `sqlplus / as sysdba` and returns pipe-delimited CSV.
 Additional SQL statements and SQL*Plus commands are rejected. The default timeout
 is 120 seconds and the default output limit is 1 MiB.
+
+Whenever the query reads `USER$`, the result includes a security follow-up that
+encourages the model to call `oracle_password_check` for each non-empty
+`SPARE4` value containing an `S:` or `T:` verifier.
+
+### Check an Oracle password verifier against the dictionary
+
+Call `oracle_password_check` with the complete `USER$.SPARE4` value. It may
+contain the Oracle 11g `S:` verifier, the Oracle 12c `T:` verifier, or both:
+
+```json
+{
+  "spare4": "S:9DEA3FA1EDC6087AD05C7E8AE3FD179D4E93CF9BBE12100B315AB84BC247"
+}
+```
+
+The tool ports the algorithms from `oracle-Password`: salted SHA-1 for `S:` and
+PBKDF2-HMAC-SHA512 plus SHA-512 for `T:`. It reports which dictionary file was
+used, which verifier versions were checked, how many candidates were checked,
+and whether a password was found. It prefers `/home/oracle/skipper/dict.txt`; if
+that file is absent, it uses only `/home/oracle/skipper/data/dict.example.txt`.
+This is an offline audit of password strength and does not attempt to log in to
+the database.
 
 ### Find a fixed-view definition
 

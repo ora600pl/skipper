@@ -61,9 +61,19 @@ class ServerTest(unittest.TestCase):
                 "oracle_debug_set_variable", "oracle_debug_memory", "oracle_debug_disassemble",
                 "oracle_debug_close",
                 "oracle_select",
+                "oracle_password_check",
                 "rico2",
             ],
         )
+
+    def test_initialize_encourages_password_check_after_user_table_reads(self):
+        server = McpServer(None)
+        initialized = server.dispatch(
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+        )
+        instructions = initialized["result"]["instructions"]
+        self.assertIn("USER$", instructions)
+        self.assertIn("oracle_password_check", instructions)
 
     def test_debug_attach_schema_advertises_instruction_breakpoints(self):
         server = McpServer(None)
