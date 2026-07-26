@@ -65,10 +65,9 @@ class OracleSysdbaTest(unittest.TestCase):
             execute_sysdba({"statement": "alter system checkpoint"}),
             "System altered.",
         )
-        self.assertEqual(
-            popen.call_args.args[0],
-            ["sqlplus", "-R", "3", "-s", "/", "as", "sysdba"],
-        )
+        command = popen.call_args.args[0]
+        self.assertEqual(command[0].rsplit("/", 1)[-1], "sqlplus")
+        self.assertEqual(command[1:], ["-R", "3", "-s", "/", "as", "sysdba"])
         self.assertIn("alter system checkpoint;\n", process.script)
         self.assertTrue(process.script.endswith("exit success rollback\n"))
 
