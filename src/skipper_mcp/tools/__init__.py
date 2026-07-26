@@ -4,6 +4,7 @@ from .oracle_view import register as register_oracle_view
 from .oracle_structure import register as register_oracle_structure
 from .oracle_debug import register as register_oracle_debug
 from .oracle_select import register as register_oracle_select
+from .oracle_sysdba import register as register_oracle_sysdba
 from .oracle_password import register as register_oracle_password
 from .oracle_redo import register as register_oracle_redo
 from .oracle_unwrap import register as register_oracle_unwrap
@@ -18,6 +19,7 @@ def register_all(registry):
     register_oracle_structure(registry)
     register_oracle_debug(registry)
     register_oracle_select(registry)
+    register_oracle_sysdba(registry)
     register_oracle_password(registry)
     register_oracle_redo(registry)
     register_oracle_unwrap(registry)

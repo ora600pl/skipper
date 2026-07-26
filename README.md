@@ -3,7 +3,8 @@
 Skipper is a lightweight Model Context Protocol (MCP) server for Oracle Database
 diagnostics. It can query Oracle fixed views, run read-only SQL, search files or
 an Oracle SGA for byte patterns, recover supported Oracle blocks with RICO3,
-infer the layout of X$ structures, and trace Oracle C functions with GDB.
+infer the layout of X$ structures, execute explicit SYSDBA actions, use ORADEBUG,
+and trace Oracle C functions with GDB.
 
 The MCP server is written entirely with the Python standard library. File and
 memory scanning and RICO3 recovery are performed by bundled utilities built from
@@ -558,6 +559,60 @@ is 120 seconds and the default output limit is 1 MiB.
 Whenever the query reads `USER$`, the result includes a security follow-up that
 encourages the model to call `oracle_password_check` for each non-empty
 `SPARE4` value containing an `S:` or `T:` verifier.
+
+### Execute a SYSDBA action
+
+Call `oracle_sysdba_execute` with one SQL or PL/SQL unit:
+
+```json
+{
+  "statement": "alter system checkpoint"
+}
+```
+
+The tool always uses local OS authentication with `sqlplus / as sysdba`.
+Read-only queries remain the responsibility of `oracle_select`; SQL*Plus
+commands and `ORADEBUG` input are rejected by this action tool. Anonymous
+PL/SQL and stored PL/SQL definitions are terminated correctly by the adapter,
+so the input must not contain a standalone SQL*Plus `/` line.
+
+Successful DML is rolled back by default. Request a durable transaction
+explicitly:
+
+```json
+{
+  "statement": "begin dbms_stats.gather_schema_stats('APP'); end;",
+  "commit": true,
+  "timeout_seconds": 600
+}
+```
+
+The `commit` option controls the final SQL*Plus transaction only. Oracle DDL
+may commit implicitly before and after execution, so `commit: false` cannot
+roll back actions such as `CREATE`, `DROP`, `TRUNCATE`, or many `ALTER`
+statements.
+
+### Run ORADEBUG
+
+Call `oracle_oradebug` with one command or an ordered array. All commands in an
+array execute in the same SQL*Plus session, which preserves the selected Oracle
+process and ORADEBUG state:
+
+```json
+{
+  "commands": [
+    "setmypid",
+    "tracefile_name"
+  ]
+}
+```
+
+Command bodies may omit the `oradebug` prefix; the adapter adds it. Newlines
+inside a command are rejected, preventing the argument from becoming a general
+SQL*Plus command channel. Use a matching cleanup command in a later call only
+when it does not depend on state from the original SQL*Plus session. For
+session-scoped sequences, include setup, inspection, and cleanup in the same
+`commands` array.
 
 ### Check an Oracle password verifier against the dictionary
 

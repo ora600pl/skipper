@@ -61,6 +61,8 @@ class ServerTest(unittest.TestCase):
                 "oracle_debug_set_variable", "oracle_debug_memory", "oracle_debug_disassemble",
                 "oracle_debug_close",
                 "oracle_select",
+                "oracle_sysdba_execute",
+                "oracle_oradebug",
                 "oracle_password_check",
                 "oracle_redo_changes",
                 "oracle_plsql_unwrap",
