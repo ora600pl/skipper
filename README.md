@@ -1,13 +1,13 @@
 # Skipper
 
 Skipper is a lightweight Model Context Protocol (MCP) server for Oracle Database
-diagnostics. It can query Oracle fixed views, run read-only SQL, search an Oracle
-SGA for byte patterns, infer the layout of X$ structures, and trace Oracle C
-functions with GDB.
+diagnostics. It can query Oracle fixed views, run read-only SQL, search files or
+an Oracle SGA for byte patterns, recover supported Oracle blocks with RICO3,
+infer the layout of X$ structures, and trace Oracle C functions with GDB.
 
-The MCP server is written entirely with the Python standard library. Memory
-scanning is performed by the bundled `focs_vm` utility, which is built from Rust
-source.
+The MCP server is written entirely with the Python standard library. File and
+memory scanning and RICO3 recovery are performed by bundled utilities built from
+Rust source.
 
 > [!WARNING]
 > Skipper is a privileged diagnostic tool. It can connect locally as SYSDBA,
@@ -25,8 +25,8 @@ Database running as user `oracle` and group `oinstall`. It uses:
 | Python 3.12 | MCP server and tests | No third-party Python packages, `pip`, or virtual environment are required. |
 | A local Oracle Database installation | Oracle diagnostic tools | The service account must be able to use local OS authentication. |
 | SQL*Plus | All `oracle_*` SQL tools | Normally found at `$ORACLE_HOME/bin/sqlplus`. |
-| Rust toolchain and Cargo | Building `focs_vm` | Only required when building or updating the scanner. |
-| GCC/linker | Building `focs_vm` | Installed from the Oracle Linux development packages. |
+| Rust toolchain and Cargo | Building `focs_vm`, `focs_file`, and `rico3` | Only required when building or updating the native tools. |
+| GCC/linker | Building the Rust tools | Installed from the Oracle Linux development packages. |
 | Linux `/proc` access | Process and SGA discovery | Required by the memory-related tools. |
 | `sudo` | Privileged memory scans and debugging | Required only when the service user cannot access the target process directly. |
 | GDB | `oracle_debug_*` tools | Optional unless C-function tracing is needed. |
@@ -89,24 +89,31 @@ rustc --version
 cargo --version
 ```
 
-### 4. Build the memory scanner
+### 4. Build the native tools
 
-Build a release binary using the dependency versions recorded in `Cargo.lock`:
+Build release binaries. `focs_vm` uses its committed lock file; the new tool
+sources currently resolve their dependency versions from their manifests:
 
 ```bash
 cd /home/oracle/skipper
 cargo build --locked --manifest-path tools/focs_vm/Cargo.toml --release
+cargo build --manifest-path tools/focs_file/Cargo.toml --release
+cargo build --manifest-path tools/rico3/Cargo.toml --release
 test -x tools/focs_vm/target/release/focs_vm
+test -x tools/focs_file/target/release/focs_file
+test -x tools/rico3/target/release/rico3
 ```
 
-The resulting executable is:
+The resulting executables are:
 
 ```text
 /home/oracle/skipper/tools/focs_vm/target/release/focs_vm
+/home/oracle/skipper/tools/focs_file/target/release/focs_file
+/home/oracle/skipper/tools/rico3/target/release/rico3
 ```
 
-Skipper finds this path automatically. Set `FOCS_VM_BIN` only when the scanner is
-installed elsewhere.
+Skipper finds these paths automatically. Use `FOCS_VM_BIN`, `FOCS_FILE_BIN`, or
+`RICO3_BIN` only when a binary is installed elsewhere.
 
 ### 5. Run the test suite
 
@@ -190,17 +197,18 @@ to run through non-interactive `sudo -n`. Grant access only to the scanner rathe
 than using `NOPASSWD: ALL`:
 
 ```bash
-printf '%s\n' 'oracle ALL=(root) NOPASSWD: /home/oracle/skipper/tools/focs_vm/target/release/focs_vm' \
+printf '%s\n' 'oracle ALL=(root) NOPASSWD: /home/oracle/skipper/tools/focs_vm/target/release/focs_vm, /home/oracle/skipper/tools/rico3/target/release/rico3' \
   | sudo tee /etc/sudoers.d/skipper-mcp >/dev/null
 sudo chmod 0440 /etc/sudoers.d/skipper-mcp
 sudo visudo -cf /etc/sudoers.d/skipper-mcp
 sudo -n /home/oracle/skipper/tools/focs_vm/target/release/focs_vm --help >/dev/null
+sudo -n /home/oracle/skipper/tools/rico3/target/release/rico3 --help >/dev/null
 ```
 
 To use the GDB tools through `sudo`, add `/usr/bin/gdb` to the same rule:
 
 ```sudoers
-oracle ALL=(root) NOPASSWD: /home/oracle/skipper/tools/focs_vm/target/release/focs_vm, /usr/bin/gdb
+oracle ALL=(root) NOPASSWD: /home/oracle/skipper/tools/focs_vm/target/release/focs_vm, /home/oracle/skipper/tools/rico3/target/release/rico3, /usr/bin/gdb
 ```
 
 Then add this line to `/etc/sysconfig/skipper-mcp`:
@@ -382,6 +390,156 @@ database. Use write commands only on verified backups or isolated laboratory
 copies. A fresh RICO2 session is created for every MCP call; put dependent
 commands in one array.
 
+### Recover Oracle blocks with RICO3
+
+The `rico3` adapter exposes all actions of the bundled recovery engine. To scan
+one or more datafiles and append recognized blocks to per-object `.dat` files:
+
+```json
+{
+  "action": "consolidate_objects_from_files",
+  "workdir": "/tmp/rico3-recovery",
+  "data_files": ["/backup/users01.dbf"],
+  "parallel": 4,
+  "allow_disk_writes": true
+}
+```
+
+To decode consolidated object files into pipe-delimited CSV, place the `.dat`
+files in `workdir` and pass their relative names:
+
+```json
+{
+  "action": "extract_data_from_files",
+  "workdir": "/tmp/rico3-recovery",
+  "data_files": ["18.dat"],
+  "allow_disk_writes": true
+}
+```
+
+RICO3 can also consolidate blocks from the SysV memory segment mapped by an
+Oracle process:
+
+```json
+{
+  "action": "consolidate_objects_from_memory",
+  "workdir": "/tmp/rico3-memory",
+  "pid": 2374,
+  "memory_size": "6G",
+  "parallel": 4,
+  "allow_disk_writes": true
+}
+```
+
+As with `focs_vm`, omitting `memory_size` selects the largest mapped SysV
+segment, while a human-readable target is resolved to its actual mapping size.
+Process-memory and buffer-visualization actions honor
+`SKIPPER_RICO3_USE_SUDO`. Consolidation and extraction append to existing
+artifacts, so use a new or intentionally selected recovery directory to avoid
+duplicate rows and blocks.
+
+The remaining actions are `visualize_buffers`, which takes `addresses_file`,
+`object_id`, and `pid`, and `decode_value`, which takes `value_hex`. For example:
+
+```json
+{"action": "decode_value", "value_hex": "c1 2b"}
+```
+
+### Find changes in redo and archived logs
+
+Call `oracle_redo_changes` with one stable redo/archived-log file or an ordered
+array and the exact `OBJECT_ID:DATA_OBJECT_ID` incarnation to inspect:
+
+```json
+{
+  "files": [
+    "/u01/app/oracle/fast_recovery_area/RICK/archivelog/2026_07_24/o1_mf_1_456.arc"
+  ],
+  "object": "74536:74536",
+  "dictionary_path": "/home/oracle/dictionaries/hr_employees.json"
+}
+```
+
+The optional dictionary uses the JSON format written by the
+`oracle-Logminer` project. It gives the adapter column names and physical data
+types. A model that obtained metadata separately can instead pass an inline
+`columns` array containing `id`, `name`, and `data_type`, plus optional `owner`
+and `object_name`. Without either metadata source, the tool still reports
+one-based column numbers and attempts a conservative physical-value
+interpretation; ambiguous values contain all plausible candidates and their raw
+bytes can be requested with `"include_raw": true`.
+
+The result is structured JSON containing:
+
+- matching layer 10/11 change vectors with RBA, SCN, opcode, AFN, DBA,
+  container and field lengths;
+- decoded conventional heap-table `INSERT`, `DELETE`, `UPDATE`, and
+  `OP:11.11` quick multi-row inserts;
+- column-level before/after values and supplemental row-locator columns;
+- XID plus `COMMITTED`, `ROLLED_BACK`, or `INCOMPLETE` transaction status when
+  an `OP:5.4` boundary is present in the supplied files.
+
+For example, the validated HR archive is summarized as:
+
+```json
+{
+  "operation": "UPDATE",
+  "rba": "000001c8.0000002e.0010",
+  "transaction": {"status": "COMMITTED", "commit_scn": 100697087},
+  "column_changes": [{
+    "column_id": 8,
+    "column_name": "SALARY",
+    "before": {"type": "NUMBER", "value": "768000"},
+    "after": {"type": "NUMBER", "value": "384000"}
+  }],
+  "row_locator": [{
+    "column_id": 1,
+    "column_name": "EMPLOYEE_ID",
+    "value": {"type": "NUMBER", "value": "100"}
+  }]
+}
+```
+
+Use `operations`, `start_scn`, and `end_scn` to narrow a search.
+`max_events`, `max_output_bytes`, and `max_file_bytes` bound server resource
+usage. The tool memory-maps input files and never modifies them.
+
+This is deliberately not a complete LogMiner replacement. It does not tail
+CURRENT redo, assemble SQL, fold savepoint compensation into a net result, or
+decode chained rows, `OP:11.12`, LOB payloads, DDL, compression, or encryption.
+Make a stable copy before examining an online redo member that LGWR may still
+be changing.
+
+### Unwrap Oracle PL/SQL
+
+Call `oracle_plsql_unwrap` with either inline `source` or a `path` to a wrapped
+SQL/PLB file:
+
+```json
+{
+  "path": "/home/oracle/packages/PCK_REPORTING.plb",
+  "format": "auto"
+}
+```
+
+The tool recognizes both Oracle 7/8/9i `9200000` DIANA/IDL serialization and
+the Oracle 10g+ Base64/substitution/zlib format. It returns structured JSON with
+the detected format, unit metadata, limitations, and complete reconstructed
+source in `unwrapped_source`. Multiple package specification/body units in one
+file are supported.
+
+For 9i input, `"best_effort": true` allows the renderer to emit explanatory
+comments for unsupported DIANA nodes instead of rejecting the unit. The default
+strict mode is preferable when the result will be compiled. Reconstructed 9i
+source is semantically equivalent but cannot restore original formatting or
+comments. The 10g+ decoder similarly cannot restore information discarded by
+Oracle's wrapper.
+
+The operation is offline and read-only: it neither compiles nor executes the
+decoded PL/SQL. `max_input_bytes` and `max_output_bytes` bound resource usage;
+both inline input and file paths use UTF-8 by default, with an optional
+`encoding` override.
+
 ### Run a read-only Oracle query
 
 Call `oracle_select` with one `SELECT` statement or a query beginning with
@@ -459,6 +617,31 @@ For a byte pattern, use hexadecimal tokens:
 If `memory_size` is omitted, Skipper selects the largest SysV shared-memory
 segment mapped by the process. A human-readable value such as `6G` is matched to
 the nearest actual mapped size; a plain integer is treated as an exact byte count.
+
+### Search an Oracle file
+
+Call `focs_file` to scan a datafile, archived redo log, dump, or another regular
+file. UTF-8 strings are the default:
+
+```json
+{
+  "file": "/backup/users01.dbf",
+  "pattern": "Steven King",
+  "parallel": 4,
+  "buffer": 256
+}
+```
+
+To use the native scanner's hexadecimal pattern syntax, set
+`"pattern_type": "hex"`:
+
+```json
+{
+  "file": "/archive/redo01.arc",
+  "pattern": "cd 00 ?? 03",
+  "pattern_type": "hex"
+}
+```
 
 ### Infer an X$ structure from a V$ or GV$ view
 
@@ -571,7 +754,10 @@ Command-line options take precedence over environment defaults.
 | `--stdio` | off | Use standard input/output instead of HTTP. |
 | `SKIPPER_ALLOWED_ORIGINS` | empty | Comma-separated browser origins allowed to send HTTP requests. |
 | `FOCS_VM_BIN` | bundled release path | Override the `focs_vm` executable. |
+| `FOCS_FILE_BIN` | bundled release path | Override the `focs_file` executable. |
+| `RICO3_BIN` | bundled release path | Override the `rico3` executable. |
 | `SKIPPER_FOCS_USE_SUDO` | false | Run `focs_vm` through `sudo -n`. |
+| `SKIPPER_RICO3_USE_SUDO` | false | Run RICO3 process-memory actions through `sudo -n`. |
 | `SQLPLUS_BIN` | auto-detected | Override the SQL*Plus executable. |
 | `ORACLE_BIN` | `$ORACLE_HOME/bin/oracle` | Override the Oracle executable used by GDB and the strings fallback. |
 | `GDB_BIN` | `gdb` | Override the GDB executable. |
@@ -594,6 +780,8 @@ cd /home/oracle/skipper
 git pull --ff-only
 source "$HOME/.cargo/env"
 cargo build --locked --manifest-path tools/focs_vm/Cargo.toml --release
+cargo build --manifest-path tools/focs_file/Cargo.toml --release
+cargo build --manifest-path tools/rico3/Cargo.toml --release
 PYTHONPATH=src /usr/bin/python3.12 -m unittest discover -s tests -v
 sudo systemctl restart skipper-mcp.service
 curl --fail http://127.0.0.1:6751/health
@@ -613,4 +801,4 @@ and a `register(registry)` function, and is then imported by
 
 ## License
 
-See [LICENSE](LICENSE).
+See [LICENSE](LICENSE) and [NOTICE](NOTICE).

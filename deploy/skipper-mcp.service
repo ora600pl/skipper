@@ -8,6 +8,7 @@ User=oracle
 Group=oinstall
 WorkingDirectory=/home/oracle/skipper
 Environment=SKIPPER_FOCS_USE_SUDO=true
+Environment=SKIPPER_RICO3_USE_SUDO=true
 EnvironmentFile=-/etc/sysconfig/skipper-mcp
 ExecStart=/usr/bin/python3.12 /home/oracle/skipper/bin/skipper-mcp --bind 0.0.0.0 --port 6751
 Restart=on-failure

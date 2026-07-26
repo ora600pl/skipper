@@ -55,14 +55,17 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(
             [tool["name"] for tool in listed["result"]["tools"]],
             [
-                "focs_vm", "oracle_view_definition", "oracle_structure_from_x",
+                "focs_vm", "focs_file", "oracle_view_definition", "oracle_structure_from_x",
                 "oracle_debug_start_session", "oracle_debug_attach", "oracle_debug_trigger",
                 "oracle_debug_inspect", "oracle_debug_backtrace", "oracle_debug_evaluate",
                 "oracle_debug_set_variable", "oracle_debug_memory", "oracle_debug_disassemble",
                 "oracle_debug_close",
                 "oracle_select",
                 "oracle_password_check",
+                "oracle_redo_changes",
+                "oracle_plsql_unwrap",
                 "rico2",
+                "rico3",
             ],
         )
 

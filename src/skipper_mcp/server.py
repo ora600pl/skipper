@@ -136,6 +136,7 @@ def build_parser(environ=None):
   SKIPPER_MCP_PATH          default MCP HTTP endpoint
   SKIPPER_ALLOWED_ORIGINS   comma-separated browser origins
   SKIPPER_FOCS_USE_SUDO     run the memory scanner through sudo -n
+  SKIPPER_RICO3_USE_SUDO    run RICO3 process-memory actions through sudo -n
 
 examples:
   skipper-mcp
