@@ -6,11 +6,13 @@ import select
 import signal
 import subprocess
 import threading
+import tempfile
 import time
 import uuid
 
 from skipper_mcp.registry import ToolError
 from skipper_mcp.tools.oracle_view import _sqlplus_path
+from skipper_mcp.tools.oracle_container import CONTAINER_SCHEMA, container_sql
 
 
 _SYMBOL_PATTERN = r"[A-Za-z_$][A-Za-z0-9_.$@]*"
@@ -101,6 +103,7 @@ class _InteractiveProcess(object):
         except OSError as exc:
             raise ToolError("cannot start {0}: {1}".format(label, exc))
         self._pending = b""
+        self.output_log = None
 
     def write(self, text):
         if self.process.poll() is not None:
@@ -112,22 +115,30 @@ class _InteractiveProcess(object):
             raise ToolError("cannot write to {0}: {1}".format(self.label, exc))
 
     def read_until(self, predicate, timeout_seconds, max_output_bytes=1024 * 1024):
-        deadline = time.time() + timeout_seconds
+        deadline = time.monotonic() + timeout_seconds
         data = self._pending
         self._pending = b""
+        discarded = 0
         while True:
-            text = data.decode("utf-8", "replace")
+            # Predicates recognize ASCII protocol markers. Latin-1 preserves
+            # byte indexes even when Oracle/GDB emits invalid UTF-8.
+            text = data.decode("latin-1")
             match = predicate(text)
             if match:
                 end = match.end() if hasattr(match, "end") else len(data)
-                # Predicates in this module match ASCII, so character and byte
-                # positions are identical up to the marker.
                 self._pending = data[end:]
-                return data[:end].decode("utf-8", "replace")
-            if len(data) > max_output_bytes:
-                raise ToolError("{0} output exceeded {1} bytes".format(self.label, max_output_bytes))
-            remaining = deadline - time.time()
+                output = data[:end]
+                if discarded or len(output) > max_output_bytes:
+                    return output[:max_output_bytes].decode("utf-8", "replace") + "\n[output truncated; fully drained to marker/prompt]\n"
+                return output.decode("utf-8", "replace")
+            # Keep a bounded prefix for delivery and a rolling tail for marker
+            # recognition. Never abandon a command halfway through its output.
+            if len(data) > max_output_bytes + 65536:
+                discarded += len(data) - max_output_bytes - 65536
+                data = data[:max_output_bytes] + data[-65536:]
+            remaining = deadline - time.monotonic()
             if remaining <= 0:
+                self._pending = data
                 raise ToolError("{0} timed out after {1}s".format(self.label, timeout_seconds))
             ready = select.select([self.process.stdout], [], [], min(remaining, 0.25))[0]
             if not ready:
@@ -141,6 +152,9 @@ class _InteractiveProcess(object):
                 tail = data.decode("utf-8", "replace")[-4096:]
                 raise ToolError("{0} closed its output: {1}".format(self.label, tail))
             data += chunk
+            if self.output_log is not None:
+                self.output_log.write(chunk)
+                self.output_log.flush()
 
     def terminate(self):
         if self.process.poll() is None:
@@ -150,8 +164,15 @@ class _InteractiveProcess(object):
             except Exception:
                 try:
                     os.killpg(self.process.pid, signal.SIGKILL)
+                    self.process.wait(timeout=3)
                 except Exception:
                     pass
+        for stream in (self.process.stdin, self.process.stdout):
+            if stream is not None:
+                stream.close()
+        if self.output_log is not None:
+            self.output_log.close()
+            self.output_log = None
 
 
 class _DebugSession(object):
@@ -165,8 +186,20 @@ class _DebugSession(object):
         self.state = "sqlplus_ready"
         self.lock = threading.RLock()
         self.created_at = time.time()
+        self.pending_sql_marker = None
+        self.job_done = None
+        self.job_output = ""
+        self.job_error = None
+        self.gdb_log_file = None
 
     def close(self):
+        if self.gdb is not None and self.state == "process_running":
+            try:
+                os.kill(self.gdb.process.pid, signal.SIGINT)
+                if self.job_done:
+                    self.job_done.wait(5)
+            except OSError:
+                pass
         with self.lock:
             if self.gdb is not None:
                 try:
@@ -176,11 +209,12 @@ class _DebugSession(object):
                     pass
                 self.gdb.terminate()
             try:
-                if self.sqlplus.process.poll() is None:
-                    self.sqlplus.write("exit\n")
+                if self.sqlplus is not None and self.sqlplus.process.poll() is None:
+                    self.sqlplus.write("exit rollback\n")
             except Exception:
                 pass
-            self.sqlplus.terminate()
+            if self.sqlplus is not None:
+                self.sqlplus.terminate()
             self.state = "closed"
 
 
@@ -237,7 +271,11 @@ def _gdb_command(session, command, timeout_seconds, max_output_bytes=1024 * 1024
         if not line.strip():
             continue
         session.gdb.write(line + "\n")
-        transcript.append(session.gdb.read_until(_gdb_prompt, timeout_seconds, max_output_bytes))
+        try:
+            transcript.append(session.gdb.read_until(_gdb_prompt, timeout_seconds, max_output_bytes))
+        except ToolError:
+            session.state = "gdb_unsynchronized"
+            raise
     return "".join(transcript)
 
 
@@ -362,15 +400,19 @@ def _run_inspection_command(session, command, frame, timeout_seconds, max_output
 
 def start_session(arguments):
     timeout = _positive_int(arguments, "timeout_seconds", 30, 600)
+    container = container_sql(arguments)
     connection = arguments.get("connection", "/ as sysdba")
     if not isinstance(connection, str) or not connection.strip() or "\n" in connection or "\r" in connection:
         raise ToolError("connection must be a non-empty single line")
-    command = [_sqlplus_path(), "-s"] + connection.split()
+    command = [_sqlplus_path(), "-R", "3", "-s"] + connection.split()
     sqlplus = _InteractiveProcess(command, "sqlplus")
     marker = "SKIPPER_READY_{0}".format(uuid.uuid4().hex)
     initialization = (
-        "whenever sqlerror exit sql.sqlcode\n"
-        "set heading off feedback off pagesize 0 verify off echo off termout off trimspool on\n"
+        "whenever oserror exit failure rollback\n"
+        "whenever sqlerror exit sql.sqlcode rollback\n"
+        "set define off\nset sqlblanklines on\nset serveroutput on size unlimited\n"
+        "set heading off\nset feedback off\nset pagesize 0\nset verify off\nset echo off\nset termout off\nset trimspool on\n"
+        + container + "set serveroutput on size unlimited\n" +
         "select 'SKIPPER_IDS:' || sys_context('USERENV','SID') || ':' || p.spid "
         "from v$process p join v$session s on s.paddr=p.addr "
         "where s.sid=to_number(sys_context('USERENV','SID'));\n"
@@ -398,9 +440,29 @@ def start_session(arguments):
 
 
 def attach_gdb(arguments):
-    session = _MANAGER.get(arguments.get("debug_session_id"))
+    external = "spid" in arguments
+    if external:
+        if "debug_session_id" in arguments:
+            raise ToolError("spid and debug_session_id are mutually exclusive")
+        spid = _positive_int(arguments, "spid", None, 2**31-1)
+        # Verify this is an Oracle server executable, not an arbitrary OS task.
+        try:
+            executable = os.path.basename(os.readlink("/proc/{0}/exe".format(spid)))
+        except OSError as exc:
+            command = _process_command("/usr/bin/readlink", ["/proc/{0}/exe".format(spid)], "SKIPPER_GDB_USE_SUDO")
+            if command[0] != "sudo":
+                raise ToolError("cannot inspect target SPID: {0}".format(exc))
+            try:
+                executable = os.path.basename(subprocess.check_output(command, stderr=subprocess.STDOUT, timeout=10).decode().strip())
+            except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as fallback:
+                raise ToolError("cannot inspect target SPID through sudo readlink: {0}".format(fallback))
+        if executable != "oracle":
+            raise ToolError("target SPID must run the Oracle server executable")
+        session = _DebugSession(uuid.uuid4().hex[:12], None, None, spid)
+    else:
+        session = _MANAGER.get(arguments.get("debug_session_id"))
     breakpoint = arguments.get("breakpoint")
-    breakpoint_command = _breakpoint_command(breakpoint)
+    breakpoint_command = _breakpoint_command(breakpoint) if breakpoint else ""
     timeout = _positive_int(arguments, "timeout_seconds", 60, 600)
     with session.lock:
         if session.gdb is not None:
@@ -413,9 +475,13 @@ def attach_gdb(arguments):
         gdb_args.extend(["-p", str(session.spid)])
         command = _process_command(gdb_bin, gdb_args, "SKIPPER_GDB_USE_SUDO")
         gdb = _InteractiveProcess(command, "gdb")
+        fd, session.gdb_log_file = tempfile.mkstemp(prefix="skipper-gdb-", suffix=".log")
+        gdb.output_log = os.fdopen(fd, "ab", buffering=0)
         session.gdb = gdb
         try:
             startup = gdb.read_until(_gdb_prompt, timeout)
+            if re.search(r"(?:ptrace:|Operation not permitted|No such process|Could not attach)", startup, re.I):
+                raise ToolError("GDB attach failed: " + startup[-4096:])
             setup = _gdb_command(
                 session,
                 "set pagination off\nset confirm off\nset print elements 64\n"
@@ -423,10 +489,12 @@ def attach_gdb(arguments):
                 "set breakpoint pending on\n{0}".format(breakpoint_command),
                 timeout,
             )
-            if not _BREAK_CREATED.search(setup):
+            if breakpoint and not _BREAK_CREATED.search(setup):
                 raise ToolError("GDB did not create breakpoint: {0}".format(setup[-4096:]))
             session.breakpoint = breakpoint
-            session.state = "breakpoint_armed_process_stopped"
+            session.state = "breakpoint_armed_process_stopped" if breakpoint else "process_stopped_unknown"
+            if external:
+                _MANAGER.add(session)
         except Exception:
             session.gdb = None
             gdb.terminate()
@@ -437,17 +505,36 @@ def attach_gdb(arguments):
         "spid": session.spid,
         "breakpoint": breakpoint,
         "state": session.state,
-        "message": "GDB attached and breakpoint armed. The Oracle process remains stopped until oracle_debug_trigger.",
+        "message": "GDB attached. The Oracle process remains stopped until oracle_debug_control or oracle_debug_trigger.",
         "gdb_startup_tail": startup[-2048:],
+        "gdb_log_file": session.gdb_log_file,
     }, indent=2, sort_keys=True)
 
 
 def _hard_parse_sql(sql, token):
+    if not isinstance(sql, str):
+        raise ToolError("sql must be a string")
     sql = sql.strip()
     if not sql:
         raise ToolError("sql must not be empty")
     if len(sql.encode("utf-8")) > 1024 * 1024:
         raise ToolError("sql must not exceed 1048576 bytes")
+    from skipper_mcp.tools.oracle_select import _sql_code, _validate_select, _SQLPLUS_COMMAND
+    from skipper_mcp.tools.oracle_sysdba import _validate_statement, _PLSQL_START, _STORED_PLSQL_START
+    # Accept the normal SQL*Plus terminator for one PL/SQL unit, then restore
+    # it after tagging. No SQL*Plus host/include/connection commands are run.
+    code = _sql_code(sql)
+    if _PLSQL_START.match(code) or _STORED_PLSQL_START.match(code):
+        sql = re.sub(r"\n\s*/\s*$", "", sql).rstrip()
+        statement, unused = _validate_statement(sql)
+        return "/* skipper_hard_parse_{0} */\n{1}\n/\n".format(token, statement)
+    if _SQLPLUS_COMMAND.search(code) or re.search(r"^\s*(?:oradebug|whenever)\b", code, re.I | re.M):
+        raise ToolError("SQL*Plus commands are not allowed in SQL/PLSQL units")
+    first = re.search(r"[A-Za-z]+", code)
+    if first and first.group(0).upper() in ("SELECT", "WITH"):
+        sql = _validate_select(sql)
+    elif first:
+        sql, unused = _validate_statement(sql)
     while sql.endswith(";"):
         sql = sql[:-1].rstrip()
     # A string consisting only of terminators/whitespace is still empty after
@@ -455,34 +542,25 @@ def _hard_parse_sql(sql, token):
     # before appending the marker so callers get a deterministic ToolError.
     if not sql:
         raise ToolError("sql must not be empty")
-    return "{0} /* skipper_hard_parse_{1} */;\n".format(sql, token)
+    # A trailing -- comment must not swallow the generated terminator.
+    separator = "\n" if "--" in sql.splitlines()[-1] else " "
+    return "{0}{2}/* skipper_hard_parse_{1} */;\n".format(sql, token, separator)
 
 
 def trigger_sql(arguments):
+    from skipper_mcp.tools.oracle_debug_control import _submit_sql, _start_execution, _execution_result
     session = _MANAGER.get(arguments.get("debug_session_id"))
     sql = arguments.get("sql")
     if not isinstance(sql, str):
         raise ToolError("sql must be a string")
     timeout = _positive_int(arguments, "timeout_seconds", 120, 3600)
     with session.lock:
-        if session.gdb is None or session.state not in ("breakpoint_armed_process_stopped", "breakpoint_hit"):
-            raise ToolError("session must have an armed GDB breakpoint before triggering SQL")
-        token = uuid.uuid4().hex
-        statement = _hard_parse_sql(sql, token)
-        session.sqlplus.write(statement)
-        output = _gdb_command(session, "continue", timeout)
-        if not _BREAK_HIT.search(output):
-            session.state = "process_stopped_unknown"
-            raise ToolError("GDB stopped without the expected breakpoint hit: {0}".format(output[-8192:]))
-        session.state = "breakpoint_hit"
-    return json.dumps({
-        "debug_session_id": session.session_id,
-        "breakpoint": session.breakpoint,
-        "hard_parse_token": token,
-        "state": session.state,
-        "gdb_stop": output[-8192:],
-        "next_tool": "oracle_debug_inspect",
-    }, indent=2, sort_keys=True)
+        _require_stopped_gdb(session)
+        token = _submit_sql(session, sql)
+        _start_execution(session, "continue")
+    result = _execution_result(session, timeout)
+    result["hard_parse_token"] = token
+    return json.dumps(result, indent=2)
 
 
 def _architecture_registers(architecture_output):
@@ -499,8 +577,7 @@ def inspect_breakpoint(arguments):
     timeout = _positive_int(arguments, "timeout_seconds", 30, 600)
     max_output = _positive_int(arguments, "max_output_bytes", 262144, 4 * 1024 * 1024)
     with session.lock:
-        if session.gdb is None or session.state != "breakpoint_hit":
-            raise ToolError("GDB must be stopped at the breakpoint before inspection")
+        _require_stopped_gdb(session)
         architecture = _gdb_command(session, "show architecture", timeout)
         registers = _architecture_registers(architecture)
         commands = ["bt full", "info args", "info registers"]
@@ -621,8 +698,7 @@ def disassemble_function(arguments):
     if flavor not in ("intel", "att"):
         raise ToolError("flavor must be intel or att")
     with session.lock:
-        if session.gdb is None:
-            raise ToolError("GDB is not attached")
+        _require_stopped_gdb(session)
         transcript = _gdb_command(
             session,
             "set disassembly-flavor {0}\ndisassemble /r {1}".format(flavor, function),
@@ -661,6 +737,7 @@ def register(registry):
             "type": "object",
             "properties": {
                 "connection": {"type": "string", "default": "/ as sysdba"},
+                "container": CONTAINER_SCHEMA,
                 "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600, "default": 30},
             },
             "additionalProperties": False,
@@ -669,6 +746,7 @@ def register(registry):
     )
     attach_properties = dict(session_property)
     attach_properties.update({
+        "spid": {"type": "integer", "minimum": 1, "description": "Attach an existing Oracle process instead of a private SQL*Plus session"},
         "breakpoint": {
             "type": "string",
             "pattern": _BREAKPOINT_PATTERN,
@@ -681,11 +759,11 @@ def register(registry):
     })
     registry.register(
         "oracle_debug_attach",
-        "Attach persistent GDB to the SQL*Plus server SPID and arm a breakpoint at a C symbol, "
-        "symbol+offset instruction, or absolute address. The process stays stopped to avoid "
+        "Attach persistent GDB to a private SQL*Plus session or an existing Oracle SPID (including background processes). "
+        "Optionally arm a breakpoint at a C symbol, symbol+offset instruction, or absolute address. The process stays stopped to avoid "
         "racing the SQL trigger.",
         {"type": "object", "properties": attach_properties,
-         "required": ["debug_session_id", "breakpoint"], "additionalProperties": False},
+         "oneOf": [{"required": ["debug_session_id"]}, {"required": ["spid"]}], "additionalProperties": False},
         attach_gdb,
     )
     trigger_properties = dict(session_property)
@@ -695,7 +773,8 @@ def register(registry):
     })
     registry.register(
         "oracle_debug_trigger",
-        "Submit uniquely tagged SQL to the stopped SQL*Plus session, continue GDB, and wait for the breakpoint hit.",
+        "Submit uniquely tagged SQL/PLSQL to the stopped SQL*Plus session, continue GDB, and wait for a stop. "
+        "A timeout returns running=true; use oracle_debug_control to wait/interrupt and oracle_debug_output to collect SQL completion.",
         {"type": "object", "properties": trigger_properties,
          "required": ["debug_session_id", "sql"], "additionalProperties": False},
         trigger_sql,
@@ -800,3 +879,5 @@ def register(registry):
          "required": ["debug_session_id"], "additionalProperties": False},
         close_session,
     )
+    from skipper_mcp.tools.oracle_debug_control import register as register_control
+    register_control(registry, session_property, inspect_properties)

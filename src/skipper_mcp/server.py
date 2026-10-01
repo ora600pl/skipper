@@ -1,5 +1,6 @@
 import argparse
 import os
+import signal
 import sys
 import traceback
 
@@ -182,6 +183,11 @@ examples:
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
+    def stop_service(signum, frame):
+        from skipper_mcp.tools.oracle_debug import _MANAGER
+        _MANAGER.close_all()
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, stop_service)
     if args.stdio:
         return run_stdio()
     from skipper_mcp.http_transport import serve_http

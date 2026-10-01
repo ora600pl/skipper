@@ -10,6 +10,8 @@ from .oracle_redo import register as register_oracle_redo
 from .oracle_unwrap import register as register_oracle_unwrap
 from .rico2 import register as register_rico2
 from .rico3 import register as register_rico3
+from .oracle_files import register as register_oracle_files
+from .oracle_redo_headers import register as register_redo_headers
 
 
 def register_all(registry):
@@ -25,3 +27,5 @@ def register_all(registry):
     register_oracle_unwrap(registry)
     register_rico2(registry)
     register_rico3(registry)
+    register_oracle_files(registry)
+    register_redo_headers(registry)

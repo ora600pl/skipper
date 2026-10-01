@@ -799,6 +799,115 @@ command channel.
 
 ## Configuration reference
 
+### PDB, diagnostic files, and independent debugger control (0.2)
+
+`oracle_select`, `oracle_sysdba_execute`, `oracle_oradebug`, and
+`oracle_debug_start_session` accept `container`, an unquoted PDB/container name.
+Skipper switches containers in the same SQL*Plus process before executing the
+request. Persistent sessions retain their container between requests. A script
+that switches containers re-enables DBMS_OUTPUT in the destination container.
+
+```json
+{"query":"select sys_context('USERENV','CON_NAME') from dual","container":"RICK1"}
+```
+
+The diagnostic additions address the gaps recorded in the October 1, 2026
+Charon VLD/LWN investigation:
+
+| Tool | Purpose |
+| --- | --- |
+| `oracle_asm_export` | Copy one ASM source into a unique regular file; returns `file` for the read/redo tools. |
+| `oracle_trace_list` | Discover trace/log files, defaulting to `V$DIAG_INFO` Diag Trace; page with `after`/`next_after` or filter by SPID. |
+| `oracle_file_read` | Read up to 1 MiB of physical bytes as base64, hex, or UTF-8 text. Page using `next_offset`; RBA validates the block's sequence. |
+| `oracle_redo_headers` | Read bounded pages of Oracle 19 little-endian VLD, 24/68-byte headers, type-1 extensions and LWN metadata. |
+| `oracle_debug_execute` | Queue one SQL/PLSQL unit or an ordered `statements` array in a persistent session. Accepts the normal PL/SQL slash terminator. |
+| `oracle_debug_output` | Consume queued SQL completion using a unique marker, without submitting more SQL. |
+| `oracle_debug_control` | `continue`, `finish`, `interrupt`, or `wait`, independently of SQL submission. |
+| `oracle_debug_breakpoint` | `add`, `list`, `delete`, `enable`, or `disable` numbered breakpoints/watchpoints. |
+| `oracle_debug_watchpoint` | Hardware `read`, `write`, or `access` watchpoints on 1, 2, 4, or 8 bytes, with hit counters and optional automatic actions. |
+
+File offsets and lengths are byte counts. RBA is `sequence.block.offset` with
+all components hexadecimal, for example `a5.fa1a.10`; supply `block_size` when
+it is not 512. `oracle_file_read` returns physical bytes, including any
+continuation-block headers. `oracle_redo_headers` skips those headers while
+decoding logical record headers and returns `next_offset` for pagination.
+It accepts a record offset or a block boundary and limits scanning with
+`max_scan_bytes`. It fails on unknown extension types, exposes packed high SCNs
+as raw components, and performs no checksum or online-write durability validation.
+LWN metadata describes a write batch and does not certify a transaction commit.
+An ASM copy of a changing online log is likewise not a durability certificate.
+
+```json
+{"source":"+DATA/RICK/ARCHIVELOG/2026_10_01/thread_1_seq_166.432.1245492479"}
+{"file":"/tmp/skipper-exports/asm-EXAMPLE/redo.bin","offset":0,"length":65536,"encoding":"base64"}
+{"file":"/tmp/skipper-exports/asm-EXAMPLE/redo.bin","rba":"a6.9c.10","count":1}
+```
+
+Set `SKIPPER_ASM_HOME` to the Grid/ASM Oracle Home and `SKIPPER_ASM_SID` to its
+instance (default `+ASM`); `ASMCMD_BIN` optionally overrides the binary.
+Exports reside in `SKIPPER_EXPORT_DIR` (default `/tmp/skipper-exports`) and
+persist until removed by the administrator. The source is never overwritten.
+
+To instrument an existing Oracle process, call `oracle_debug_attach` with
+`spid` instead of `debug_session_id`. Only an Oracle server executable is
+accepted. `breakpoint` is optional. This creates a debugger session without a
+SQL*Plus process; submit workload through another session. Closing this
+attachment detaches GDB and leaves the target Oracle process running.
+If Oracle's executable link is protected by `/proc` permissions and GDB uses
+sudo, allow the read-only identity probe as well:
+
+```sudoers
+oracle ALL=(root) NOPASSWD: /usr/bin/readlink /proc/*/exe
+```
+
+```json
+{"spid":12345}
+{"debug_session_id":"ID","action":"add","location":"kcrfw_post+0","on_hit":{"backtrace":12,"registers":true,"auto_continue":true,"max_hits":10}}
+{"debug_session_id":"ID","address":"0x100021738","size":8,"mode":"read","on_hit":{"backtrace":12,"registers":true,"memory":[{"address":"0x100021738","count":1,"unit":"giant","format":"hex"}],"auto_continue":true,"max_hits":20}}
+{"debug_session_id":"ID","action":"continue","timeout_seconds":1}
+{"debug_session_id":"ID","action":"interrupt","timeout_seconds":30}
+```
+
+Addresses above are examples from the 19.32 ARM64 lab; resolve addresses for your
+actual build/process. Each instrumented hit increments `$skipper_hits_NUMBER`.
+`on_hit.max_hits` disables the breakpoint/watchpoint at that count; with
+`auto_continue=true` the process continues. Without `max_hits` capture continues
+until explicitly interrupted. `on_hit` accepts only structured stack, register,
+and memory probes, rather than arbitrary GDB command strings.
+
+A control/trigger wait timeout returns `running=true`; it does not cancel GDB
+execution. Use `wait` or `interrupt` before issuing inspection commands.
+When using a private SQL*Plus session, queue SQL with `oracle_debug_execute`,
+resume GDB if stopped, then collect completion with `oracle_debug_output`.
+Collect the previous completion before submitting another unit/script.
+Skipper adds no COMMIT to persistent SQL; execute COMMIT/ROLLBACK explicitly.
+Oracle DDL can still commit implicitly.
+Closing a private SQL*Plus session requests rollback of any uncommitted work;
+SQL/OS errors also request rollback before exiting the session.
+SQL*Plus host, include, connection, and other client commands are rejected.
+
+Long GDB/SQL output is bounded in the response but fully drained to the prompt
+or completion marker, keeping subsequent requests synchronized. Attach/control
+responses include `gdb_log_file`: a mode-0600 transcript containing the complete
+GDB output, downloadable through `oracle_file_read` even after the session closes.
+Always close debugger sessions after use. Retained GDB logs should be removed
+by the administrator when no longer needed.
+
+The reproducible live smoke exercises a private Oracle process, not LGWR:
+
+```bash
+SKIPPER_GDB_USE_SUDO=true SKIPPER_ASM_HOME=/u01/app/19.32/grid \
+  /usr/bin/python3.12 scripts/smoke_diagnostics.py --candidate \
+  --container RICK1 --asm-source +DATA/RICK/ARCHIVELOG/path \
+  --watch-address 0x100021738
+```
+
+`--candidate` starts a temporary local listener on 6752; omit it to check the
+installed service on 6751. The optional read-watchpoint check initializes
+LogMiner over the supplied archive, which can generate normal Oracle audit
+redo. It creates no schema objects or application rows. The script closes its
+sessions and removes its own ASM export on completion.
+
 Command-line options take precedence over environment defaults.
 
 | Setting | Default | Purpose |

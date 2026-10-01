@@ -5,6 +5,7 @@ import subprocess
 
 from skipper_mcp.registry import ToolError
 from skipper_mcp.tools import oracle_view
+from skipper_mcp.tools.oracle_container import CONTAINER_SCHEMA, container_sql
 
 
 _SQLPLUS_COMMAND = re.compile(
@@ -125,10 +126,11 @@ def execute_select(arguments):
     commands = (
         "whenever oserror exit failure rollback\n"
         "whenever sqlerror exit sql.sqlcode rollback\n"
-        "set define off sqlblanklines on heading on feedback on pagesize 50000 "
-        "verify off echo off termout off linesize 32767 long 1000000 "
-        "longchunksize 1000000 trimspool on tab off\n"
+        "set define off\nset sqlblanklines on\nset heading on\nset feedback on\nset pagesize 50000\nset "
+        "verify off\nset echo off\nset termout off\nset linesize 32767\nset long 1000000\nset "
+        "longchunksize 1000000\nset trimspool on\nset tab off\n"
         "set markup csv on delimiter '|' quote on\n"
+        + container_sql(arguments)
         + query
         + ";\nexit success\n"
     )
@@ -173,6 +175,7 @@ def register(registry):
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "A single Oracle SELECT statement"},
+                "container": CONTAINER_SCHEMA,
                 "timeout_seconds": {
                     "type": "integer", "minimum": 1, "maximum": 3600, "default": 120
                 },

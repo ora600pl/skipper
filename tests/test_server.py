@@ -60,6 +60,8 @@ class ServerTest(unittest.TestCase):
                 "oracle_debug_inspect", "oracle_debug_backtrace", "oracle_debug_evaluate",
                 "oracle_debug_set_variable", "oracle_debug_memory", "oracle_debug_disassemble",
                 "oracle_debug_close",
+                "oracle_debug_control", "oracle_debug_execute", "oracle_debug_output",
+                "oracle_debug_breakpoint", "oracle_debug_watchpoint",
                 "oracle_select",
                 "oracle_sysdba_execute",
                 "oracle_oradebug",
@@ -68,6 +70,7 @@ class ServerTest(unittest.TestCase):
                 "oracle_plsql_unwrap",
                 "rico2",
                 "rico3",
+                "oracle_file_read", "oracle_trace_list", "oracle_asm_export", "oracle_redo_headers",
             ],
         )
 

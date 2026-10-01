@@ -6,6 +6,7 @@ import subprocess
 from skipper_mcp.registry import ToolError
 from skipper_mcp.tools.oracle_select import _sql_code
 from skipper_mcp.tools.oracle_view import _decode_output, _sqlplus_path
+from skipper_mcp.tools.oracle_container import CONTAINER_SCHEMA, container_sql
 
 
 _ERROR_LINE = re.compile(r"(?:ORA-|SP2-|TNS-)[0-9A-Z-]+", re.I)
@@ -168,9 +169,11 @@ def execute_sysdba(arguments):
     script = (
         "whenever oserror exit failure rollback\n"
         "whenever sqlerror exit sql.sqlcode rollback\n"
-        "set define off sqlblanklines on heading on feedback on pagesize 50000 "
-        "verify off echo off termout off linesize 32767 long 1000000 "
-        "longchunksize 1000000 trimspool on tab off serveroutput on size unlimited\n"
+        "set define off\nset sqlblanklines on\nset heading on\nset feedback on\nset pagesize 50000\nset "
+        "verify off\nset echo off\nset termout off\nset linesize 32767\nset long 1000000\nset "
+        "longchunksize 1000000\nset trimspool on\nset tab off\nset serveroutput on size unlimited\n"
+        + container_sql(arguments)
+        + "set serveroutput on size unlimited\n"
         + statement
         + terminator
         + "exit success {0}\n".format(transaction)
@@ -194,9 +197,10 @@ def execute_oradebug(arguments):
     script = (
         "whenever oserror exit failure rollback\n"
         "whenever sqlerror exit sql.sqlcode rollback\n"
-        "set define off heading off feedback off pagesize 0 verify off echo off "
-        "termout off linesize 32767 long 1000000 longchunksize 1000000 "
-        "trimspool on tab off\n"
+        "set define off\nset heading off\nset feedback off\nset pagesize 0\nset verify off\nset echo off\nset "
+        "termout off\nset linesize 32767\nset long 1000000\nset longchunksize 1000000\nset "
+        "trimspool on\nset tab off\n"
+        + container_sql(arguments)
         + "".join("oradebug {0}\n".format(command) for command in commands)
         + "exit success\n"
     )
@@ -217,6 +221,7 @@ def register(registry):
         {
             "type": "object",
             "properties": {
+                "container": CONTAINER_SCHEMA,
                 "statement": {
                     "type": "string",
                     "description": "One SQL or PL/SQL action to execute as SYSDBA",
@@ -248,6 +253,7 @@ def register(registry):
         {
             "type": "object",
             "properties": {
+                "container": CONTAINER_SCHEMA,
                 "commands": {
                     "oneOf": [
                         {"type": "string"},
