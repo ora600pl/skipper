@@ -68,7 +68,7 @@ class ServerTest(unittest.TestCase):
                 "oracle_password_check",
                 "oracle_redo_changes",
                 "oracle_plsql_unwrap",
-                "rico2",
+                "rico2", "rico2_inspect_block", "rico2_read_row", "rico2_select_rows", "rico2_set_column",
                 "rico3",
                 "oracle_file_read", "oracle_trace_list", "oracle_asm_export", "oracle_redo_headers",
             ],

@@ -44,7 +44,6 @@ class Rico2ToolTest(unittest.TestCase):
             "find /c RICO2",
             "checksum",
             "verify",
-            "select where col0=c:RICO2",
             "help",
             "quit",
             "show",
@@ -55,7 +54,7 @@ class Rico2ToolTest(unittest.TestCase):
         self.assertIn("Found at offset: 32", result)
         self.assertIn("BBED-compatible commands", result)
         self.assertIn("session ended by QUIT", result)
-        self.assertNotIn("rico2[14]", result)
+        self.assertNotIn("rico2[13]", result)
 
     def test_modify_requires_explicit_confirmation_and_can_be_undone(self):
         commands = ["set dba 1,1", "set offset 32", "modify -h deadbeef", "undo", "show dirty"]
@@ -97,6 +96,17 @@ class Rico2ToolTest(unittest.TestCase):
         with open(self.datafiles[2], "rb") as target:
             target.seek(self.block_size + 32)
             self.assertEqual(b"RICO2-MCP-BLOCK!", target.read(16))
+
+    def test_batch_consent_is_checked_before_an_earlier_disk_write(self):
+        with open(self.datafiles[2], "r+b") as target:
+            target.seek(self.block_size + 32)
+            target.write(b"KEEP")
+        with self.assertRaisesRegex(ToolError, "confirm_modifications"):
+            self.call(["set dba 1,1", "set mode edit", "copy to dba 2,1",
+                       "assign /x deadbeef"], allow_disk_writes=True)
+        with open(self.datafiles[2], "rb") as target:
+            target.seek(self.block_size + 32)
+            self.assertEqual(b"KEEP", target.read(4))
 
     def test_validation_and_command_errors_become_tool_errors(self):
         with self.assertRaisesRegex(ToolError, "listfile"):

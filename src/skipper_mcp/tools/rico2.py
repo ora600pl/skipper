@@ -2,6 +2,7 @@ import contextlib
 import importlib.util
 import io
 import os
+import re
 import shlex
 import threading
 
@@ -68,7 +69,7 @@ def _truncate(text, max_output_bytes):
     return "[output truncated to last {0} bytes]\n{1}".format(max_output_bytes, suffix)
 
 
-def execute(arguments):
+def execute(arguments, *, strict_verify=False):
     if not isinstance(arguments, dict):
         raise ToolError("arguments must be an object")
     listfile = arguments.get("listfile")
@@ -89,6 +90,17 @@ def execute(arguments):
     if not 1024 <= max_output_bytes <= 16 * 1024 * 1024:
         raise ToolError("max_output_bytes must be between 1024 and 16777216")
 
+    # Validate consent for the whole batch before any command can write.
+    for command in commands:
+        verb = _command_verb(command)
+        column_set = re.match(r"\s*set\s+\*kdbr\[", command, re.IGNORECASE)
+        if (verb in ("modify", "assign") or column_set) and not confirm_modifications:
+            raise ToolError("{0} requires confirm_modifications=true".format(
+                "Column SET" if column_set else verb.upper()))
+        if verb in ("save", "revert", "dupa", "copy") and not allow_disk_writes:
+            raise ToolError("{0} writes a data file; set allow_disk_writes=true explicitly".format(
+                verb.upper()))
+
     output = io.StringIO()
     number = 0
     # RICO2 is a print-oriented interactive program. Serializing executions keeps
@@ -101,19 +113,10 @@ def execute(arguments):
                 rico.add_file(listfile)
                 for number, command in enumerate(commands, 1):
                     verb = _command_verb(command)
-                    if verb in ("modify", "assign") and not confirm_modifications:
-                        raise ToolError(
-                            "{0} requires confirm_modifications=true".format(verb.upper())
-                        )
-                    if verb in ("save", "revert", "dupa", "copy") and not allow_disk_writes:
-                        raise ToolError(
-                            "{0} writes a data file; set allow_disk_writes=true explicitly".format(
-                                verb.upper()
-                            )
-                        )
                     print("rico2[{0}]> {1}".format(number, command))
                     running = engine.execute_command(
-                        rico, command, confirm_modify=True if verb in ("modify", "assign") else None
+                        rico, command, confirm_modify=True if verb in ("modify", "assign") else None,
+                        strict_verify=strict_verify,
                     )
                     if not running:
                         print("RICO2 session ended by {0}.".format(verb.upper()))
@@ -135,7 +138,9 @@ def register(registry):
         "isolated session. Supports INFO, SHOW, SET, DUMP, MAP, PRINT, EXAMINE, FIND, "
         "SELECT, MODIFY/ASSIGN, SUM/CHECKSUM, VERIFY, COPY, UNDO, REVERT/DUPA, SAVE, "
         "HELP and EXIT/QUIT. Data-file writes require allow_disk_writes=true; in-memory "
-        "MODIFY/ASSIGN requires confirm_modifications=true.",
+        "MODIFY/ASSIGN and SET *kdbr[row].colN require confirm_modifications=true. "
+        "Supports heap/cluster column resizing, EDIT FORCE, SELECT TABLE, logical "
+        "index_entries and automatic value inference.",
         {
             "type": "object",
             "properties": {
@@ -159,7 +164,7 @@ def register(registry):
                 "confirm_modifications": {
                     "type": "boolean",
                     "default": False,
-                    "description": "Explicitly confirm each in-memory MODIFY or ASSIGN command",
+                    "description": "Explicitly confirm in-memory MODIFY, ASSIGN, or column SET commands",
                 },
                 "allow_disk_writes": {
                     "type": "boolean",
@@ -178,3 +183,5 @@ def register(registry):
         },
         execute,
     )
+    from .rico2_named import register as register_named
+    register_named(registry)

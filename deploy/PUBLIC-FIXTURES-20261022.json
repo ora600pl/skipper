@@ -1,0 +1,77 @@
+[
+  {
+    "file": "tools/rico2/research/heap-resize/README.md",
+    "sha256": "3c8dda363940134bba252ed71f746f75817e4de0a8e03cd9a2b3fa3b84878d18",
+    "bytes": 9150
+  },
+  {
+    "file": "tools/rico2/research/heap-resize/dbverify-examples.log",
+    "sha256": "2c51d8de345ce0f300182f014538b354ee9d0c90a37f59ae0ac15759dd4e80b2",
+    "bytes": 4023
+  },
+  {
+    "file": "tools/rico2/research/heap-resize/dbverify-results.json",
+    "sha256": "6c6978e635e3a55774748b704c1fab1202f1244c99a7fbaa1cb8472222fce1c7",
+    "bytes": 8029
+  },
+  {
+    "file": "tools/rico2/research/heap-resize/lab_dbverify.py",
+    "sha256": "626f188ddf8c3c97c1146e6afeeeaf623f25f0cdaec85a4f6507cc730bfef27a",
+    "bytes": 5404
+  },
+  {
+    "file": "tools/rico2/research/heap-resize/native-sql-results.json",
+    "sha256": "7abf76198e33f605756d53eae2e746285bf0d83df10f32ebff6d22f2ce259b2d",
+    "bytes": 307
+  },
+  {
+    "file": "tools/rico2/research/heap-resize/native-sql.log",
+    "sha256": "20f3399ca4abba6310a52d027549ed771e233d19b2abfb2a985794f6f287c05b",
+    "bytes": 24997
+  },
+  {
+    "file": "tools/rico2/research/heap-resize/original-45699.bin",
+    "sha256": "0da963ed9b91aefd75a733af5498cd96cafd748f55fde253307389ece1d756a9",
+    "bytes": 8192
+  },
+  {
+    "file": "tools/rico2/research/heap-resize/original-45700.bin",
+    "sha256": "d3435125478da76cc7d82496e90aa02cb3ccf3bf8bfb7e240c26bae95eebade3",
+    "bytes": 8192
+  },
+  {
+    "file": "tools/rico2/research/heap-resize/static-evidence.json",
+    "sha256": "1f15131c62e2b1a39ea5fea58a46332aef63851d5009bde74f2ad7c12567693a",
+    "bytes": 13633
+  },
+  {
+    "file": "tools/rico3/lab/restore-lab.sql",
+    "sha256": "d2151c86f398139f14cd9bec253102d1a3b544c7f30a4ccb80f51f25d0f14b8a",
+    "bytes": 1502
+  },
+  {
+    "file": "tools/rico3/lab/setup.sql",
+    "sha256": "9cca6f2286c8ba8503b159f58dd1bad4e58467b149e27c960da969dc403f2723",
+    "bytes": 240
+  },
+  {
+    "file": "tools/rico3/lab/simulate_overwrite.sql",
+    "sha256": "6ef59914c0f7010fef47f76a718ffa245b4a4e71255bbe976dd8b5c5b961b955",
+    "bytes": 2651
+  },
+  {
+    "file": "tools/rico3/tests/fixtures/plsql_redo/README.md",
+    "sha256": "9c828aecb022c5821516e51032d7e5a769abaa15cf98fbbbaa7bc79d3e7b4840",
+    "bytes": 441
+  },
+  {
+    "file": "tools/rico3/tests/fixtures/plsql_redo/original.source",
+    "sha256": "a19de13d444c373017ae9e97468e5a143904a96aa2b2aa53582e421c9e06ea77",
+    "bytes": 1071
+  },
+  {
+    "file": "tools/rico3/tests/fixtures/plsql_redo/overwrite.arc",
+    "sha256": "cd2b420879a12d16ee1ed77fc6197bfb7b75842697e4a1060152d067b27f06b1",
+    "bytes": 47616
+  }
+]

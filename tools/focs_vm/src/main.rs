@@ -1,10 +1,10 @@
 use clap::Parser;
-use patternscan::scan;
+#[path = "../../common/pattern_scan.rs"]
+mod pattern_scan;
 use pretty_hex::*;
 use proc_maps::{get_process_maps, Pid};
 use std::error::Error;
 use std::fs::{File, OpenOptions};
-use std::io::Cursor;
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
@@ -58,38 +58,6 @@ struct Args {
     ///Bytes to print before and after --write-offset
     #[clap(default_value_t = 128, long)]
     write_preview: usize,
-}
-
-fn scan_memory(pid: u64, scan_from: u64, scan_to: u64, pattern: String, buffer_to_print: usize) {
-    print!(
-        "Scanning memory from {} to {} in a separate thread\n",
-        scan_from, scan_to
-    );
-
-    let fname = format!("/proc/{}/mem", pid); //memory file
-    let mut f = File::open(fname).unwrap();
-
-    let mut position = scan_from;
-    while position < scan_to {
-        f.seek(SeekFrom::Start(position)).unwrap();
-        let mut buffer = [0; 1_048_576]; //1M buffer
-        f.read(&mut buffer).unwrap();
-        let positions = scan(Cursor::new(buffer), &pattern).unwrap();
-        if positions.len() > 0 {
-            println!("\nFound {} positions in a chunk", positions.len());
-            for p in positions {
-                let start = p as usize;
-                let end = std::cmp::min(start + buffer_to_print, buffer.len());
-                println!("Offset: {} \n", p + position as usize);
-                println!("{:?}\n\t", buffer[start..end].hex_dump());
-            }
-        }
-        position += 1_048_576;
-        print!(
-            "\rScanned: {} %",
-            ((position - scan_from) as f64 / (scan_to - scan_from) as f64 * 100 as f64) as u8
-        );
-    }
 }
 
 fn watch_memory_offset(pid: u64, offset: u64) {
@@ -232,28 +200,27 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         }
 
-        let chunk = mem_size / args.parallel;
-        let mut scan_from_chunk = scan_from;
-        let mut threads: Vec<thread::JoinHandle<_>> = Vec::new();
-
-        while scan_from_chunk < scan_to {
-            let mut scan_to_chunk = scan_from_chunk + chunk;
-            if scan_to_chunk > scan_to {
-                scan_to_chunk = scan_to;
-            }
-            let t = thread::Builder::new().stack_size(32 * 1024 * 1024);
-            let p = pattern.clone();
-            threads.push(
-                t.spawn(move || {
-                    scan_memory(pid, scan_from_chunk, scan_to_chunk, p, args.buffer);
-                })
-                .unwrap(),
-            );
-            scan_from_chunk += chunk;
+        if scan_to == scan_from {
+            return Err("no process mapping matches memory_size".into());
         }
-
-        for t in threads {
-            t.join().unwrap();
+        let mut threads = Vec::new();
+        for (start, end) in pattern_scan::ranges(scan_from, scan_to, args.parallel)? {
+            let pattern = pattern.clone();
+            threads.push(thread::spawn(move || -> io::Result<()> {
+                let mut file = File::open(format!("/proc/{}/mem", pid))?;
+                pattern_scan::scan_range(
+                    &mut file,
+                    start,
+                    end,
+                    scan_to,
+                    &pattern,
+                    args.buffer,
+                    |offset, bytes| println!("Offset: {} \n{:?}", offset, bytes.hex_dump()),
+                )
+            }));
+        }
+        for worker in threads {
+            worker.join().map_err(|_| "scan worker panicked")??;
         }
     } else {
         watch_memory_offset(pid, args.watch);

@@ -1,0 +1,13 @@
+{
+  "action": "recover plsql from redo",
+  "workdir": ".",
+  "data_files": ["tests/fixtures/plsql_redo/overwrite.arc"],
+  "redo": {
+    "source_object_id": 377,
+    "source_data_object_id": 377,
+    "container_id": 3,
+    "object_ids": [76251],
+    "output_dir": "plsql-recovery-demo",
+    "max_images": 1000000
+  }
+}

@@ -13,6 +13,7 @@ _ACTIONS = (
     "consolidate_objects_from_memory",
     "visualize_buffers",
     "decode_value",
+    "recover_plsql_from_redo",
 )
 
 
@@ -92,7 +93,54 @@ def _require_writes(arguments):
         )
 
 
+def _redo_options(value):
+    if not isinstance(value, dict):
+        raise ToolError("redo must be an object")
+    bounds = {
+        "source_object_id": (1, 4294967295),
+        "source_data_object_id": (1, 4294967295),
+        "container_id": (0, 4294967295),
+        "start_scn": (0, 18446744073709551615),
+        "end_scn": (0, 18446744073709551615),
+        "max_images": (1, 1000000),
+    }
+    if set(value) - set(bounds) - {"object_ids", "output_dir"}:
+        raise ToolError("unsupported redo option")
+    options = dict(value)
+    for key, (minimum, maximum) in bounds.items():
+        if key not in options and key not in ("source_object_id", "source_data_object_id", "container_id"):
+            continue
+        item = options.get(key)
+        if type(item) is not int or not minimum <= item <= maximum:
+            raise ToolError("redo.{0} must be an integer between {1} and {2}".format(key, minimum, maximum))
+    ids = options.get("object_ids", [])
+    if not isinstance(ids, list) or len(ids) > 1000 or any(
+        type(item) is not int or not 1 <= item <= 4294967295 for item in ids
+    ):
+        raise ToolError("redo.object_ids must be an array of up to 1000 positive object IDs")
+    if options.get("start_scn", 0) > options.get("end_scn", 18446744073709551615):
+        raise ToolError("redo.start_scn exceeds end_scn")
+    output = options.setdefault("output_dir", "plsql-recovery")
+    if not isinstance(output, str) or output in ("", ".", "..") or any(
+        char in output for char in ("/", "\\", "\x00")
+    ):
+        raise ToolError("redo.output_dir must be a new directory name inside workdir")
+    return options
+
+
 def _params(arguments, action):
+    if action == "recover_plsql_from_redo":
+        _require_writes(arguments)
+        workdir = _workdir(arguments, True)
+        options = _redo_options(arguments.get("redo"))
+        if os.path.lexists(os.path.join(workdir, options["output_dir"])):
+            raise ToolError("redo.output_dir already exists; choose a new directory")
+        return {
+            "action": "recover plsql from redo", "workdir": workdir,
+            "data_files": _files(arguments.get("data_files"), "data_files"),
+            "redo": options,
+        }, False
+
     if action == "consolidate_objects_from_files":
         _require_writes(arguments)
         workdir = _workdir(arguments, True)
@@ -188,9 +236,12 @@ def execute(arguments):
         command = ["sudo", "-n"] + command
     output = _run_with_params(command, params, timeout_seconds, max_output_bytes)
     if action in ("consolidate_objects_from_files", "extract_data_from_files",
-                  "consolidate_objects_from_memory"):
+                  "consolidate_objects_from_memory", "recover_plsql_from_redo"):
+        directory = params["workdir"]
+        if action == "recover_plsql_from_redo":
+            directory = os.path.join(directory, params["redo"]["output_dir"])
         header = "RICO3 action completed. Recovery directory: {0}.".format(
-            params["workdir"]
+            directory
         )
         return header + ("\n" + output if output else "")
     if output:
@@ -205,8 +256,10 @@ def register(registry):
         "rico3",
         "Run a validated RICO3 Oracle block-recovery action: consolidate supported "
         "objects from files or process memory, extract recovered rows, visualize "
-        "buffer headers, or decode one Oracle value. Consolidation and extraction "
-        "append files in workdir and require allow_disk_writes=true.",
+        "buffer headers, decode one Oracle value, or recover PL/SQL before/after "
+        "source images from offline redo copies. Recovery writes artifacts in workdir "
+        "and requires allow_disk_writes=true. Redo images do not prove commit status "
+        "or complete source; use one database/incarnation/thread per run.",
         {
             "type": "object",
             "properties": {
@@ -248,6 +301,22 @@ def register(registry):
                     "type": "string",
                     "minLength": 1,
                     "description": "Hexadecimal Oracle value for decode_value",
+                },
+                "redo": {
+                    "type": "object",
+                    "description": "Required by recover_plsql_from_redo; identifiers must come from the source database",
+                    "properties": {
+                        "source_object_id": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+                        "source_data_object_id": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+                        "container_id": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+                        "object_ids": {"type": "array", "maxItems": 1000, "items": {"type": "integer", "minimum": 1, "maximum": 4294967295}},
+                        "start_scn": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
+                        "end_scn": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
+                        "max_images": {"type": "integer", "minimum": 1, "maximum": 1000000, "default": 1000000},
+                        "output_dir": {"type": "string", "minLength": 1, "default": "plsql-recovery", "description": "New directory name inside workdir; existing output is never overwritten"},
+                    },
+                    "required": ["source_object_id", "source_data_object_id", "container_id"],
+                    "additionalProperties": False,
                 },
                 "parallel": {
                     "type": "integer",

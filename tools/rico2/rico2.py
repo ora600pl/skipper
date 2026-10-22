@@ -18,13 +18,16 @@
 # ------------------------------------------------------------------------------
 
 from struct import Struct
+import hashlib
 import importlib.util
 import math
 import os
+import re
 import shlex
 import sys
 from binascii import hexlify as _hexlify
 from binascii import unhexlify as _unhexlify
+from datetime import datetime
 from decimal import Decimal
 
 
@@ -46,7 +49,33 @@ def text_to_bytes(data):
     return data.encode("utf-8")
 
 
+def generate_oracle_password_verifiers(password, salt_s=None, salt_t=None):
+    """Build Oracle 11g S: and 12c T: verifiers for a UTF-8 password.
+
+    Explicit salts make the function reproducible for independent test vectors;
+    normal commands generate fresh cryptographically random salts.
+    """
+    if not isinstance(password, str) or not password or any(c in password for c in "\x00\r\n"):
+        raise ValueError("GENPWD requires a non-empty password without NUL or newline")
+    password_bytes = password.encode("utf-8")
+    salt_s = os.urandom(10) if salt_s is None else salt_s
+    salt_t = os.urandom(16) if salt_t is None else salt_t
+    if not isinstance(salt_s, bytes) or len(salt_s) != 10:
+        raise ValueError("S: salt must contain exactly 10 bytes")
+    if not isinstance(salt_t, bytes) or len(salt_t) != 16:
+        raise ValueError("T: salt must contain exactly 16 bytes")
+
+    digest_s = hashlib.sha1(password_bytes + salt_s).digest()
+    speedy_key = hashlib.pbkdf2_hmac(
+        "sha512", password_bytes, salt_t + b"AUTH_PBKDF2_SPEEDY_KEY", 4096, dklen=64)
+    digest_t = hashlib.sha512(speedy_key + salt_t).digest()
+    return "S:{0};T:{1}".format(
+        (digest_s + salt_s).hex().upper(), (digest_t + salt_t).hex().upper())
+
+
 class OracleType(object):
+    TYPE_NAMES = {'c': 'TEXT', 'n': 'NUMBER', 't': 'DATE'}
+
     def __init__(self, data_hex, type_name = None):
         self.value_string = None
         self.ubyte = Struct("B")
@@ -66,16 +95,13 @@ class OracleType(object):
 
     def decode_date(self, data_hex):
         data_hex_b = unhexlify(data_hex)
-        century = "{0:02d}".format(data_hex_b[0] - 100)
-        year = "{0:02d}".format(data_hex_b[1] - 100)
-        month = "{0:02d}".format(data_hex_b[2])
-        day = "{0:02d}".format(data_hex_b[3])
-        hour = "{0:02d}".format(data_hex_b[4] - 1)
-        minute = "{0:02d}".format(data_hex_b[5] - 1)
-        second = "{0:02d}".format(data_hex_b[6] - 1)
-
-        date_string = century + year + "-" + month + "-" + day + ":" + hour + ":" + minute + ":" + second
-        return date_string
+        if len(data_hex_b) != 7:
+            raise ValueError("An Oracle DATE must contain 7 bytes")
+        year = (data_hex_b[0] - 100) * 100 + data_hex_b[1] - 100
+        value = datetime(year, data_hex_b[2], data_hex_b[3],
+                         data_hex_b[4] - 1, data_hex_b[5] - 1,
+                         data_hex_b[6] - 1)
+        return value.strftime("%Y-%m-%d %H:%M:%S")
 
     def decode_string(self, data_hex, characterset=None):
         return unhexlify(data_hex).decode(characterset or "latin-1")
@@ -83,9 +109,9 @@ class OracleType(object):
     def decode_number(self, data_hex):
         data_hex_b = unhexlify(data_hex)
         if data_hex == "80":
-            return 0
+            return "0"
 
-        if data_hex_b[-1] != 102:
+        if data_hex_b[0] > 128:
             exPot = data_hex_b[0] - 193
             numberValue = "0."
             exPot = exPot * 2 + 2
@@ -97,12 +123,76 @@ class OracleType(object):
             numberValue = "-0."
             exPot = exPot * 2 + 2
 
-            for value in data_hex_b[1:-1]:
+            mantissa = data_hex_b[1:-1] if data_hex_b[-1] == 102 else data_hex_b[1:]
+            for value in mantissa:
                 numberValue += "{0:02d}".format(101 - value)
 
         fVal = Decimal(numberValue)
         powVal = Decimal(10) ** Decimal(exPot)
-        return str(fVal * powVal).rstrip("0").rstrip(".")
+        result = format(fVal * powVal, "f")
+        if "." in result:
+            result = result.rstrip("0").rstrip(".")
+        return result
+
+    @staticmethod
+    def _looks_like_number(data):
+        if data == b"\x80":
+            return True
+        if len(data) < 2 or len(data) > 21:
+            return False
+        if data[0] > 128:
+            mantissa = data[1:]
+            return (all(1 <= value <= 100 for value in mantissa) and
+                    mantissa[-1] != 1)
+        if data[0] < 128:
+            if data[-1] == 102:
+                mantissa = data[1:-1]
+            elif len(data) == 21:
+                mantissa = data[1:]
+            else:
+                return False
+            return (bool(mantissa) and
+                    all(2 <= value <= 101 for value in mantissa) and
+                    mantissa[-1] != 101)
+        return False
+
+    @classmethod
+    def infer(cls, data_hex):
+        """Return (type name, decoded value) for a high-confidence guess."""
+        if data_hex == "*NULL*":
+            return "NULL", "*NULL*"
+        try:
+            data = unhexlify(data_hex)
+        except (TypeError, ValueError):
+            return None
+
+        # DATE has a rigid seven-byte layout. Validate every component to
+        # avoid treating arbitrary seven-byte values as dates.
+        if len(data) == 7:
+            try:
+                return cls.TYPE_NAMES['t'], cls(data_hex, 't').value_string
+            except (ValueError, IndexError):
+                pass
+
+        # NUMBER has strict mantissa ranges and a canonical negative
+        # terminator. Check it before text so values such as -1 (3e6466),
+        # whose bytes happen to be printable ASCII, are still decoded.
+        if cls._looks_like_number(data):
+            try:
+                return cls.TYPE_NAMES['n'], cls(data_hex, 'n').value_string
+            except (ValueError, IndexError, ArithmeticError):
+                pass
+
+        for characterset in ("utf-8", "latin-1"):
+            try:
+                value = data.decode(characterset)
+            except UnicodeDecodeError:
+                continue
+            if value and value.isprintable():
+                return cls.TYPE_NAMES['c'], value
+            if characterset == "latin-1":
+                break
+        return None
 
 
 class Rico(object):
@@ -145,7 +235,7 @@ class Rico(object):
         self.struct_kcbh = Struct("BBBBIIHBBHH")
 
         # First 44 bytes of ktbbh
-        self.struct_ktbbh = Struct("BIIIHBBI")
+        self.struct_ktbbh = Struct("BIIIBBBBI")
 
         # 24 bytes for ITL slot
         self.struct_ktbbhitl = Struct("HHIIHBHHI")
@@ -159,6 +249,7 @@ class Rico(object):
         self.struct_kdxle = Struct("<BBBBIhhhhhhIIBB2x")
 
         self.edit_mode = False
+        self.force_edit = False
         self.current_offset = 0
         self.count = 512
         self.width = 80
@@ -173,6 +264,7 @@ class Rico(object):
         self.index_header = None
         self.index_offsets = []
         self.index_entries = []
+        self.index_logical_entries = []
 
         self.row_header = {"cluster_key": 128, "head_piece": 32, "first_data": 8, "first_column_from_prev_piece": 2,
                            "last_column_in_next_piece": 1, "clustered_table_member": 64, "deleted": 16, "last_data": 4}
@@ -242,7 +334,7 @@ class Rico(object):
             "FILENAME": self.current_block_desc.get("FILE_NAME", "N/A"),
             "LISTFILE": self.listfile or "N/A",
             "BLOCKSIZE": self.block_size,
-            "MODE": "Edit" if self.edit_mode else "Browse",
+            "MODE": "Edit Force" if self.force_edit else "Edit" if self.edit_mode else "Browse",
             "IBASE": self._base_name(self.ibase),
             "OBASE": self._base_name(self.obase),
             "WIDTH": self.width,
@@ -305,7 +397,8 @@ class Rico(object):
             "SLOT": slot,
         }
 
-    def _parse_columns(self, start, count, end=None, allow_trailing_marker=False):
+    def _parse_columns(self, start, count, end=None, allow_trailing_marker=False,
+                       stop_at_index_marker=False):
         end = self.block_size - 4 if end is None else min(end, self.block_size - 4)
         columns = []
         pos = start
@@ -315,6 +408,8 @@ class Rico(object):
             col_offset = pos
             col_len = self.block_data[pos]
             pos += 1
+            if col_len == 254 and stop_at_index_marker:
+                break
             if col_len == 255:
                 columns.append([0, col_offset, "*NULL*"])
                 continue
@@ -331,20 +426,131 @@ class Rico(object):
             pos += col_len
         return columns, pos
 
-    def get_index_details(self):
+    def _decode_index_leaf_entry(self, entry, header, end):
+        real = entry["OFFSET"]
+        if header["ENTRY_FORMAT"] == "RAW":
+            entry["RAW"] = hexlify(self.block_data[real:end])
+            return entry
+        if real + 2 + header["DSZ"] > end:
+            raise ValueError("truncated leaf entry")
+
+        entry["FLAG"] = self.block_data[real]
+        entry["LOCK"] = self.block_data[real + 1]
+        column_start = real + 2
+        if header["DSZ"]:
+            entry["DATA"] = self.block_data[column_start:column_start + header["DSZ"]]
+            if header["DSZ"] >= 6:
+                entry["ROWID"] = self.decode_rowid(entry["DATA"][:6])
+            if header["DSZ"] > 6:
+                entry["DATA_SUFFIX"] = hexlify(entry["DATA"][6:])
+            column_start += header["DSZ"]
+
+        parsed_columns, entry["DATA_END"] = self._parse_columns(
+            column_start, header["NCOLS"], end)
+        entry["PARSED_NCOLS"] = len(parsed_columns)
+        entry["COL_DATA"] = parsed_columns
+        if header["DSZ"] == 0 and parsed_columns and parsed_columns[-1][0] == 6:
+            rowid_column = parsed_columns[-1]
+            entry["ROWID"] = self.decode_rowid(unhexlify(rowid_column[2]))
+            entry["ROWID_COLUMN"] = rowid_column
+            entry["COL_DATA"] = parsed_columns[:-1]
+
+        # An IOT top index stores the table row immediately after the key.
+        # The embedded row begins with a normal row flag/lock/ncols header.
+        if (header["DSZ"] == 0 and entry["FLAG"] & 0x04 and
+                entry["DATA_END"] + 3 <= end):
+            row_pos = entry["DATA_END"]
+            row_flag = self.block_data[row_pos]
+            if row_flag & self.row_header["head_piece"]:
+                row_lock = self.block_data[row_pos + 1]
+                ncols = self.block_data[row_pos + 2]
+                row_pos += 3
+                if ncols == 254:
+                    if row_pos + 2 > end:
+                        raise ValueError("truncated IOT row column count")
+                    ncols = self.ushort.unpack(self.block_data[row_pos:row_pos + 2])[0]
+                    row_pos += 2
+                iot_columns, row_pos = self._parse_columns(row_pos, ncols, end)
+                entry["IOT_ROW"] = {
+                    "FLAG": row_flag, "LOCK": row_lock, "NCOLS": ncols,
+                    "COL_DATA": iot_columns,
+                }
+                entry["DATA_END"] = row_pos
+        return entry
+
+    def _ktb_payload_offset(self):
+        """Return the first byte after ktbbh, ITLs, and any KTB extension."""
         end_of_ktbbh = 20 + 24 + self.current_block_desc["ITLS"] * 24
-        ktbbh_flags = self.block_data[38]
+        flags = self.block_data[38]
         extension_size = 0
-        if ktbbh_flags & 0x30:
+        if flags & 0x30:
             extension_size = 8
-            if ktbbh_flags & 0x20:
+            if flags & 0x20:
                 variable_size_offset = end_of_ktbbh + 4
                 if variable_size_offset + 2 > self.block_size - 4:
-                    raise ValueError("KTB index header extension exceeds the block")
+                    raise ValueError("KTB header extension exceeds the block")
                 extension_size += self.ushort.unpack(
                     self.block_data[variable_size_offset:variable_size_offset + 2])[0]
+        return end_of_ktbbh + extension_size
 
-        base = end_of_ktbbh + extension_size
+    def _walk_packed_index_leaf(self, header):
+        """Decode every packed leaf record, including records without kd_off pointers."""
+        real_offsets = [
+            item[2] for item in self.index_offsets
+            if item[2] is not None and 0 <= item[2] < self.block_size - 4
+        ]
+        if not real_offsets or header["ENTRY_FORMAT"] != "BTREE_LEAF":
+            return None
+
+        packed_end = max(real_offsets)
+        pos = header["ROWDATA_START"] + 4
+        if not (0 <= pos < packed_end <= self.block_size - 4):
+            return None
+
+        slots_by_offset = {}
+        for slot, (_, _, real) in enumerate(self.index_offsets):
+            if real is not None:
+                slots_by_offset.setdefault(real, slot)
+
+        entries = []
+        while pos < packed_end:
+            entry = {
+                "SLOT": slots_by_offset.get(pos),
+                "POINTER": pos - header["OFFSET"],
+                "OFFSET": pos,
+                "END": packed_end,
+                "SOURCE": "KD_OFF" if pos in slots_by_offset else "FEO_GAP",
+            }
+            try:
+                self._decode_index_leaf_entry(entry, header, packed_end)
+            except (ValueError, IndexError):
+                return None
+
+            next_pos = entry.get("DATA_END", pos)
+            if next_pos <= pos or next_pos > packed_end:
+                return None
+
+            # Purged/deleted rows (flag 0x01 with no owning ITL) and control
+            # records occupy packed rowdata but are not counted by kdxconro.
+            is_nonlogical = (entry.get("FLAG") == 0xff or
+                             (entry.get("FLAG") == 0x01 and entry.get("LOCK") == 0))
+            if not is_nonlogical:
+                rowid = entry.get("ROWID")
+                if header["DSZ"] >= 6:
+                    if not rowid or rowid["FILE_ID"] not in self.file_names:
+                        return None
+                elif not entry.get("IOT_ROW"):
+                    if not rowid or rowid["FILE_ID"] not in self.file_names:
+                        return None
+                entries.append(entry)
+            pos = next_pos
+
+        if pos != packed_end or len(entries) != header["NROWS"]:
+            return None
+        return entries
+
+    def get_index_details(self):
+        base = self._ktb_payload_offset()
         if base + self.struct_kdxbr.size > self.block_size - 4:
             raise ValueError("Index header exceeds the block")
         level = self.block_data[base]
@@ -413,35 +619,13 @@ class Rico(object):
                 continue
             next_offsets = [value for value in boundaries if value > real]
             end = next_offsets[0] if next_offsets else header["ROWDATA_END"]
-            entry = {"SLOT": slot, "POINTER": pointer, "OFFSET": real, "END": end}
+            entry = {
+                "SLOT": slot, "POINTER": pointer, "OFFSET": real, "END": end,
+                "SOURCE": "KD_OFF",
+            }
             try:
                 if kind == "LEAF":
-                    if header["ENTRY_FORMAT"] == "RAW":
-                        entry["RAW"] = hexlify(self.block_data[real:end])
-                        self.index_entries.append(entry)
-                        continue
-                    if real + 2 + header["DSZ"] > end:
-                        raise ValueError("truncated leaf entry")
-                    entry["FLAG"] = self.block_data[real]
-                    entry["LOCK"] = self.block_data[real + 1]
-                    column_start = real + 2
-                    if header["DSZ"]:
-                        entry["DATA"] = self.block_data[column_start:column_start + header["DSZ"]]
-                        if header["DSZ"] >= 6:
-                            entry["ROWID"] = self.decode_rowid(entry["DATA"][:6])
-                        if header["DSZ"] > 6:
-                            entry["DATA_SUFFIX"] = hexlify(entry["DATA"][6:])
-                        column_start += header["DSZ"]
-
-                    parsed_columns, entry["DATA_END"] = self._parse_columns(
-                        column_start, header["NCOLS"], end)
-                    entry["PARSED_NCOLS"] = len(parsed_columns)
-                    entry["COL_DATA"] = parsed_columns
-                    if header["DSZ"] == 0 and parsed_columns and parsed_columns[-1][0] == 6:
-                        rowid_column = parsed_columns[-1]
-                        entry["ROWID"] = self.decode_rowid(unhexlify(rowid_column[2]))
-                        entry["ROWID_COLUMN"] = rowid_column
-                        entry["COL_DATA"] = parsed_columns[:-1]
+                    self._decode_index_leaf_entry(entry, header, end)
                 else:
                     if real + 4 > end:
                         raise ValueError("truncated branch entry")
@@ -453,21 +637,70 @@ class Rico(object):
                     entry["CHILD_FILE"] = child_file
                     entry["CHILD_BLOCK"] = child_dba % self.max_block
                     entry["COL_DATA"], entry["DATA_END"] = self._parse_columns(
-                        real + 4, header["NCOLS"], end, allow_trailing_marker=True)
+                        real + 4, header["NCOLS"], end, allow_trailing_marker=True,
+                        stop_at_index_marker=True)
             except (ValueError, IndexError) as error:
                 entry["PARSE_ERROR"] = str(error)
             self.index_entries.append(entry)
 
+        implicit_entries = []
+        if kind == "LEAF" and header["ENTRY_FORMAT"] == "BTREE_LEAF":
+            explicit_offsets = [
+                entry["OFFSET"] for entry in self.index_entries
+                if entry.get("SOURCE") == "KD_OFF"
+            ]
+            first_explicit = min(explicit_offsets) if explicit_offsets else header["ROWDATA_END"]
+            implicit_pos = header["ROWDATA_START"] + 4
+            while implicit_pos < first_explicit:
+                entry = {
+                    "SLOT": None, "POINTER": None, "OFFSET": implicit_pos,
+                    "END": first_explicit, "SOURCE": "FEO_GAP",
+                }
+                try:
+                    self._decode_index_leaf_entry(entry, header, first_explicit)
+                    if entry.get("DATA_END", implicit_pos) <= implicit_pos:
+                        raise ValueError("implicit leaf entry has zero length")
+                    rowid = entry.get("ROWID")
+                    if not rowid or rowid["FILE_ID"] not in self.file_names:
+                        raise ValueError("implicit leaf entry does not contain a valid physical ROWID")
+                    if entry.get("PARSED_NCOLS", 0) != header["NCOLS"]:
+                        raise ValueError("implicit leaf entry has an unexpected column count")
+                except (ValueError, IndexError) as error:
+                    entry["PARSE_ERROR"] = str(error)
+                    implicit_entries.append(entry)
+                    break
+                implicit_entries.append(entry)
+                implicit_pos = entry["DATA_END"]
+            if implicit_entries and not implicit_entries[-1].get("PARSE_ERROR") and implicit_pos != first_explicit:
+                implicit_entries[-1]["PARSE_ERROR"] = "implicit leaf entries do not reach the first kd_off record"
+
+        self.index_entries.extend(implicit_entries)
+        if kind == "LEAF":
+            packed_entries = self._walk_packed_index_leaf(header)
+            if packed_entries is not None:
+                self.index_entries = packed_entries
+                self.index_logical_entries = list(reversed(packed_entries))
+            else:
+                explicit_logical = sorted(
+                    [entry for entry in self.index_entries if entry.get("SOURCE") == "KD_OFF"],
+                    key=lambda item: item["SLOT"])
+                implicit_logical = sorted(implicit_entries, key=lambda item: item["OFFSET"], reverse=True)
+                self.index_logical_entries = explicit_logical + implicit_logical
+        else:
+            self.index_logical_entries = list(self.index_entries)
+        for logical_slot, entry in enumerate(self.index_logical_entries):
+            entry["LOGICAL_SLOT"] = logical_slot
+
         self.index_header = header
         self.current_block_desc["INDEX_KIND"] = kind
         self.current_block_desc["INDEX_LEVEL"] = header["LEVEL"]
-        self.current_block_desc["INDEX_ROWS"] = len(self.index_entries)
+        self.current_block_desc["INDEX_ROWS"] = len(self.index_logical_entries)
 
     def get_row_details(self):
         num_of_itls = self.current_block_desc["ITLS"]
 
         delcared_rows_offset = 24 * num_of_itls + self.numOfRowsOffset + self.offset_mod
-        declared_rows = self.ubyte.unpack(self.block_data[delcared_rows_offset:delcared_rows_offset + 1])[0]
+        declared_rows = self.ushort.unpack(self.block_data[delcared_rows_offset:delcared_rows_offset + 2])[0]
         actual_rows = 0
 
         num_of_tables_offset = 24 * num_of_itls + self.kdbhntabOffset + self.offset_mod
@@ -475,6 +708,22 @@ class Rico(object):
         # first row pointer in a block
         row_pointer_offset = self.rowDataOffset + 24 * num_of_itls + 4 * (num_of_tables - 1) + self.offset_mod
         self.current_block_desc["FIRST_KDBR"] = row_pointer_offset
+        if row_pointer_offset + 2 * declared_rows > self.block_size - 4:
+            raise ValueError("Heap row directory exceeds the block")
+        table_by_slot = {}
+        kdbt_offset = row_pointer_offset - 4 * num_of_tables
+        if 0 <= kdbt_offset and kdbt_offset + 4 * num_of_tables <= self.block_size - 4:
+            for table_number in range(num_of_tables):
+                first, count = Struct('<HH').unpack_from(
+                    self.block_data, kdbt_offset + 4 * table_number)
+                if first + count > declared_rows or any(
+                        slot in table_by_slot for slot in range(first, first + count)):
+                    table_by_slot = {}
+                    break
+                table_by_slot.update((slot, table_number) for slot in range(first, first + count))
+        self.current_block_desc["KDBT_VALID"] = len(table_by_slot) == declared_rows
+        if not self.current_block_desc["KDBT_VALID"]:
+            table_by_slot = {}
 
         if declared_rows > 0:
 
@@ -482,7 +731,8 @@ class Rico(object):
                 try:
                     self.kdbr_data.append({})
                     stored_pointer = self.ushort.unpack(self.block_data[row_pointer_offset:row_pointer_offset + 2])[0]
-                    if stored_pointer == 0xffff:
+                    fseo = self.ushort.unpack_from(self.block_data, self._ktb_payload_offset() + 8)[0]
+                    if stored_pointer == 0xffff or stored_pointer < fseo:
                         self.kdbr_data[row]["UNUSED"] = True
                         self.kdbr_data[row]["POINTER"] = -1
                         row_pointer_offset += 2
@@ -494,6 +744,8 @@ class Rico(object):
                     self.kdbr_data[row]["OFFSET"] = row_pointer
                     self.kdbr_data[row]["FLAG"] = row_header[0]
                     self.kdbr_data[row]["LOCK"] = row_header[1]
+                    if row in table_by_slot:
+                        self.kdbr_data[row]["TABLE_NO"] = table_by_slot[row]
 
                     hfl = self.row_header["head_piece"] + self.row_header["first_data"] + self.row_header["last_data"]
                     hfld = self.row_header["head_piece"] + self.row_header["first_data"] + self.row_header["last_data"] + self.row_header["deleted"]
@@ -559,6 +811,8 @@ class Rico(object):
 
                         self.kdbr_data[row]["COL_DATA"] = []
                         for i in range(ncols):
+                            if row_pos >= self.block_size - 4:
+                                raise ValueError("Heap column header exceeds the block")
                             col_offset = row_pos
                             col_len = self.ubyte.unpack(self.block_data[row_pos:row_pos+1])[0]
                             row_pos += 1
@@ -568,9 +822,13 @@ class Rico(object):
                                 col_len = 0
                             else:
                                 if col_len == 254:
+                                    if row_pos + 2 > self.block_size - 4:
+                                        raise ValueError("Heap column length exceeds the block")
                                     col_len = self.ushort.unpack(self.block_data[row_pos:row_pos + 2])[0]
                                     row_pos += 2
 
+                                if row_pos + col_len > self.block_size - 4:
+                                    raise ValueError("Heap column data exceeds the block")
                                 col_data_hex = hexlify(self.block_data[row_pos:row_pos+col_len])
 
                             self.kdbr_data[row]["COL_DATA"].append([col_len, col_offset, col_data_hex])
@@ -603,10 +861,10 @@ class Rico(object):
                     elif row_header[0] == cluster_member_flag:
                         ncols = self.ubyte.unpack(self.block_data[row_pos:row_pos + 1])[0]
                         row_pos += 1
-                        table_number = self.ubyte.unpack(self.block_data[row_pos:row_pos + 1])[0]
+                        member_byte = self.ubyte.unpack(self.block_data[row_pos:row_pos + 1])[0]
                         row_pos += 1
                         self.kdbr_data[row]["NCOLS"] = ncols
-                        self.kdbr_data[row]["TABNO"] = table_number
+                        self.kdbr_data[row]["CLUSTER_MEMBER_BYTE"] = member_byte
                         self.kdbr_data[row]["CLUSTER_MEMBER"] = True
                         self.kdbr_data[row]["COL_DATA"], row_pos = self._parse_columns(row_pos, ncols)
 
@@ -782,6 +1040,7 @@ class Rico(object):
         self.index_header = None
         self.index_offsets = []
         self.index_entries = []
+        self.index_logical_entries = []
         self.min_rowdata = -1
         self.max_rowdata = -1
         self.current_rowp = 0
@@ -791,17 +1050,17 @@ class Rico(object):
         self.current_block_desc["BLOCK_SUBTYPE"] = block_subtype
 
         if block_type == 6:
-            self.current_block_desc["ITLS"] = \
-                self.ubyte.unpack(self.block_data[self.ktbbhictOffset:self.ktbbhictOffset + 1])[0]
-
+            # The ITL count occupies byte 36. Byte 37 can be nonzero and is
+            # not part of it.
+            itls = self.block_data[self.ktbbhictOffset]
+            if not 1 <= itls <= (self.block_size - 48) // 24:
+                raise ValueError("Invalid ITL count in KTB header: {0}".format(itls))
+            self.current_block_desc["ITLS"] = itls
             end_of_ktbbh = 20 + 24 + self.current_block_desc["ITLS"] * 24
-            mod_flags = self.uint2.unpack(self.block_data[end_of_ktbbh:end_of_ktbbh+8])
-            if mod_flags[0] == 0 and mod_flags[1] == 0:
-                self.offset_mod = 0
-            elif mod_flags[0] == 0 and mod_flags[1] > 0:
-                self.offset_mod = -4
-            elif mod_flags[0] > 0 and mod_flags[1] > 0:
-                self.offset_mod = -8
+            # The old content-based heuristic mistook an empty kdbh for a
+            # four-byte KTB extension.  KTB flags are authoritative and the
+            # same extension rule applies to table, cluster, and index blocks.
+            self.offset_mod = self._ktb_payload_offset() - end_of_ktbbh - 8
 
         if block_type == 6 and block_subtype == 1:
             self.get_row_details()
@@ -810,7 +1069,8 @@ class Rico(object):
             num_of_itls = self.current_block_desc["ITLS"]
             for i in range(nrows):
                 row_pointer = self.ushort.unpack(self.block_data[row_pointer_offset:row_pointer_offset + 2])[0]
-                if row_pointer == 0xffff:
+                fseo = self.ushort.unpack_from(self.block_data, self._ktb_payload_offset() + 8)[0]
+                if row_pointer == 0xffff or row_pointer < fseo:
                     self.kdbr.append([row_pointer_offset, -1, None])
                     row_pointer_offset += 2
                     continue
@@ -851,6 +1111,7 @@ class Rico(object):
         print("\n")
 
     def map(self):
+        self.require_block()
         print(" File: " + self.current_block_desc["FILE_NAME"] + "(" + str(self.current_block_desc["FILE_ID"]) + ")")
         print(" Block: " + str(self.current_block_desc["DBA"] & (self.max_block-1))
               + "\t\t\tDba: " + str(hex(self.current_block_desc["DBA"])))
@@ -865,8 +1126,7 @@ class Rico(object):
         print(" " + description + "\n")
         print(" struct kcbh, 20 bytes\t\t\t\t@0\n")
         if block_type == 6:
-            print(" struct ktbbh, {0:>3s} bytes \t\t\t@20\n".format(
-                str(24 + self.current_block_desc["ITLS"] * 24)))
+            print(" struct ktbbh, {0:>3s} bytes \t\t\t@20\n".format(str(24 + self.current_block_desc["ITLS"]*24)))
 
         if block_type == 6 and block_subtype == 1:
             kdbh_offset = 20 + 24 + self.current_block_desc["ITLS"]*24 + self.offset_mod + 8
@@ -878,10 +1138,12 @@ class Rico(object):
             print(" sb2 kdbr[" + str(self.current_block_desc["DECLARED_ROWS"]) + "]\t\t\t\t\t@"
                   + str(self.current_block_desc["FIRST_KDBR"]))
             free_space_start = self.current_block_desc["FIRST_KDBR"] + self.current_block_desc["DECLARED_ROWS"] * 2
-            free_space_size = self.min_rowdata - free_space_start
+            rowdata_start = self.min_rowdata if self.min_rowdata >= 0 else self.block_size - 4
+            rowdata_end = self.max_rowdata if self.max_rowdata >= 0 else rowdata_start
+            free_space_size = max(0, rowdata_start - free_space_start)
             print("\n ub1 freespace[" + str(free_space_size) + "]\t\t\t\t@" + str(free_space_start))
-            rowdata_size = self.max_rowdata - self.min_rowdata
-            print("\n ub1 rowdata[" + str(rowdata_size) + "]\t\t\t\t@" + str(self.min_rowdata))
+            rowdata_size = max(0, rowdata_end - rowdata_start)
+            print("\n ub1 rowdata[" + str(rowdata_size) + "]\t\t\t\t@" + str(rowdata_start))
 
         elif block_type == 6 and block_subtype == 2 and self.index_header:
             header = self.index_header
@@ -939,22 +1201,23 @@ class Rico(object):
                 number, item[0], item[1], item[2]))
         print("")
 
-    def p_index_entry(self, slot):
-        if not self.index_header:
-            raise RuntimeError("The selected block is not an index data block")
-        if slot < 0 or slot >= len(self.index_offsets):
-            raise ValueError("kd_off[{0}] is outside the index offset table".format(slot))
-        matches = [entry for entry in self.index_entries if entry["SLOT"] == slot]
-        if not matches:
-            pointer = self.index_offsets[slot][1]
-            real = self.index_offsets[slot][2]
-            if pointer < 0:
-                raise ValueError("kd_off[{0}] is a negative sentinel ({1})".format(slot, pointer))
-            raise ValueError(
-                "kd_off[{0}] points to pad or outside decoded rowdata at offset {1}".format(slot, real))
-        entry = matches[0]
+    def p_index_entries(self):
+        if not self.index_header or self.index_header["KIND"] != "LEAF":
+            raise RuntimeError("Logical index entries are available only for index leaf blocks")
+        for entry in self.index_logical_entries:
+            if entry.get("SOURCE") == "KD_OFF":
+                source = "kd_off[{0}]".format(entry["SLOT"])
+            else:
+                source = "FEO gap"
+            print("index_entry[{0}]\t\t@{1}\t{2}".format(
+                entry["LOGICAL_SLOT"], entry["OFFSET"], source))
+        print("")
+
+    def _print_index_entry_data(self, entry, label):
         self.current_offset = entry["OFFSET"]
-        print("index entry kd_off[{0}]\t\t@{1}".format(slot, entry["OFFSET"]))
+        print("{0}\t\t@{1}".format(label, entry["OFFSET"]))
+        if entry.get("SOURCE") == "FEO_GAP":
+            print("source=FEO gap (no direct kd_off pointer)")
         if entry.get("PARSE_ERROR"):
             print("parse error: " + entry["PARSE_ERROR"])
             return
@@ -974,9 +1237,81 @@ class Rico(object):
             print("child dba={0} [file: {1} block: {2}]".format(
                 hex(entry["CHILD_DBA"]), entry["CHILD_FILE"], entry["CHILD_BLOCK"]))
         for number, column in enumerate(entry.get("COL_DATA", [])):
-            print("col{0:>5s}[{1:6s} @{2}: {3}".format(
-                str(number), str(column[0]) + "]", column[1], column[2]))
+            self._print_column("col", number, column)
+        if entry.get("IOT_ROW"):
+            iot_row = entry["IOT_ROW"]
+            print("iot row flag={0} lock={1} ncols={2}".format(
+                hex(iot_row["FLAG"]), hex(iot_row["LOCK"]), iot_row["NCOLS"]))
+            for number, column in enumerate(iot_row.get("COL_DATA", [])):
+                self._print_column("iotcol", number, column)
         print("")
+
+    @staticmethod
+    def _column_value(data_hex, type_code=None):
+        if data_hex == "*NULL*":
+            return None
+        if type_code:
+            return str(OracleType(data_hex, type_code).value_string)
+        inferred = OracleType.infer(data_hex)
+        if inferred is None:
+            return None
+        type_name, value = inferred
+        return "{0} [{1}?]".format(value, type_name)
+
+    def _print_column(self, prefix, number, column, type_code=None):
+        value = self._column_value(column[2], type_code)
+        raw = column[2]
+        if value is None:
+            print("{0}{1:>5s}[{2:6s} @{3}: {4}".format(
+                prefix, str(number), str(column[0]) + "]", column[1], raw))
+        else:
+            print("{0}{1:>5s}[{2:6s} @{3}: {4:40s} {5}".format(
+                prefix, str(number), str(column[0]) + "]", column[1], raw, value))
+
+    def p_index_entry(self, slot):
+        if not self.index_header:
+            raise RuntimeError("The selected block is not an index data block")
+        if slot < 0 or slot >= len(self.index_offsets):
+            raise ValueError("kd_off[{0}] is outside the index offset table".format(slot))
+        matches = [entry for entry in self.index_entries if entry["SLOT"] == slot]
+        if not matches:
+            pointer = self.index_offsets[slot][1]
+            real = self.index_offsets[slot][2]
+            if pointer < 0:
+                raise ValueError(
+                    "kd_off[{0}] is a negative sentinel ({1}); use PRINT index_entries for logical records".format(
+                        slot, pointer))
+
+            # BBED dereferences every non-negative kd_off value, even when it
+            # is one of the two directory-control values rather than an index
+            # record.  The upper-boundary value normally lands in the pad near
+            # the block tail, while a zero value points back to the kdx header.
+            # Preserve those physical semantics for PRINT *kd_off[n]; logical
+            # records remain available through PRINT *index_entry[n].
+            if real == self.index_header["OFFSET"]:
+                self.current_offset = real
+                self.p_kdx()
+                return
+            if (self.index_header["ROWDATA_END"] <= real < self.block_size - 4):
+                self.current_offset = real
+                print("pad")
+                print("---")
+                print("ub1 pad\t\t\t\t\t@{0}\t{1}\n".format(
+                    real, hex(self.block_data[real])))
+                return
+            raise ValueError(
+                "kd_off[{0}] points to pad or outside decoded rowdata at offset {1}; "
+                "use PRINT index_entries for logical records".format(slot, real))
+        entry = matches[0]
+        self._print_index_entry_data(entry, "index entry kd_off[{0}]".format(slot))
+
+    def p_logical_index_entry(self, logical_slot):
+        if not self.index_header or self.index_header["KIND"] != "LEAF":
+            raise RuntimeError("Logical index entries are available only for index leaf blocks")
+        if logical_slot < 0 or logical_slot >= len(self.index_logical_entries):
+            raise ValueError("index_entry[{0}] is outside the logical index entry list".format(logical_slot))
+        entry = self.index_logical_entries[logical_slot]
+        self._print_index_entry_data(entry, "logical index_entry[{0}]".format(logical_slot))
 
     def p_tailchk(self):
         tailchk_off = self.block_size-4
@@ -996,6 +1331,10 @@ class Rico(object):
             kdbtnrow = self.ushort.unpack(self.block_data[kdbt_offset + i * 4 + 2 : kdbt_offset + i * 4 + 4])[0]
             print("\tsb2 kdbtoffs\t\t\t\t@" + str(kdbt_offset + i * 4) + "\t" + str(kdbtoffs))
             print("\tsb2 kdbtnrow\t\t\t\t@" + str(kdbt_offset + i * 4 + 2) + "\t" + str(kdbtnrow))
+            if kdbtnrow:
+                print("\tkdbr slots:\t\t\t\t" + str(kdbtoffs) + " to " + str(kdbtoffs + kdbtnrow - 1))
+            else:
+                print("\tkdbr slots:\t\t\t\t(empty)")
 
         print(" ")
 
@@ -1047,7 +1386,9 @@ class Rico(object):
         print("cols@" + str(row["OFFSET"] + 2) + ":\t" + str(row["NCOLS"]))
 
         if row.get("CLUSTER_MEMBER"):
-            print("cluster table@" + str(row["OFFSET"] + 3) + ":\t" + str(row["TABNO"]))
+            print("cluster table (kdbt):\t" + str(row.get("TABLE_NO", "unknown")))
+            print("cluster member byte@" + str(row["OFFSET"] + 3) + ":\t" +
+                  str(row["CLUSTER_MEMBER_BYTE"]))
         elif row.get("CLUSTER_KEY"):
             print("cluster key slots:\t" + str(row["FIRST_SLOT"]) + " to " + str(row["LAST_SLOT"]))
             for label, rowid in (("first rowid", row["FIRST_ROWID"]), ("last rowid", row["LAST_ROWID"])):
@@ -1063,34 +1404,20 @@ class Rico(object):
         print("\n")
 
         for i in range(row["NCOLS"]):
-            if types is None:
-                print("col{0:>5s}[{1:6s} {2}:  {3}".format(str(i), str(row["COL_DATA"][i][0]) + "]",
-                                                           "@" + str(row["COL_DATA"][i][1]),
-                                                           row["COL_DATA"][i][2]))
-            else:
-                if len(types) > i and row["COL_DATA"][i][2] != "*NULL*":
-                    ot = OracleType(row["COL_DATA"][i][2], types[i])
-                    value_string = ot.value_string
-                else:
-                    value_string = " "
-
-                print("col{0:>5s}[{1:6s} {2}:  {3:40s} {4}".format(str(i),
-                                                                   str(row["COL_DATA"][i][0]) + "]",
-                                                                   "@" + str(row["COL_DATA"][i][1]),
-                                                                   row["COL_DATA"][i][2],
-                                                                   value_string))
+            type_code = types[i] if types and len(types) > i else None
+            self._print_column("col", i, row["COL_DATA"][i], type_code)
 
         print("\n")
 
     def examine(self, pattern):
         if pattern[0:2] == "/r":
-            self.p_kdbr_data(self.current_rowp, pattern[2:])
+            self.p_kdbr_data(self.current_rowp, pattern[2:] or None)
             return
 
         self.require_block()
         mode = pattern.lower()
         if mode not in ("/x", "/c", "/d", "/u", "/o"):
-            raise ValueError("EXAMINE format must be /x, /c, /d, /u, /o or /r<types>")
+            raise ValueError("EXAMINE format must be /x, /c, /d, /u, /o, /r or /r<types>")
         data = self.block_data[self.current_offset:min(self.current_offset + self.count, self.block_size)]
         print(" File: {0} ({1}) Block: {2} Offset: {3}".format(
             self.current_block_desc["FILE_NAME"], self.current_block_desc["FILE_ID"],
@@ -1124,9 +1451,12 @@ class Rico(object):
             "kdxle": self.p_kdx,
             "kdxbr": self.p_kdx,
             "kd_off": self.p_kd_off,
+            "index_entries": self.p_index_entries,
             "tailchk": self.p_tailchk,
         }
-        if name.startswith("*kd_off["):
+        if name.startswith("*index_entry["):
+            self.p_logical_index_entry(int(name.split("[")[1][:-1]))
+        elif name.startswith("*kd_off["):
             self.p_index_entry(int(name.split("[")[1][:-1]))
         elif name.startswith("kd_off["):
             self.p_kd_off(int(name.split("[")[1][:-1]))
@@ -1139,22 +1469,32 @@ class Rico(object):
         else:
             raise ValueError("Unsupported PRINT structure: " + name)
 
-    def select(self, col_desc, search_pattern):
-        rowp = 0
-        data_type = search_pattern[0]
-        search_string = search_pattern[2:]
-        col = int(col_desc.split()[1][3:])
-        found_row = -1
-
-        for r in self.kdbr_data:
-            col_data = OracleType(r["COL_DATA"][col][2], data_type)
-            if col_data.value_string == search_string:
-                found_row = rowp
-                print("Found at *kdbr[" + str(found_row) + "]")
-
-            rowp += 1
-
-        if found_row == -1:
+    def select(self, col, data_type, search_string, table_number=None):
+        self.require_block()
+        self._require_table_data_block()
+        if table_number is not None and not self.current_block_desc.get("KDBT_VALID"):
+            raise ValueError("Cannot filter by table: kdbt does not cover the row directory")
+        found = False
+        for rowp, row in enumerate(self.kdbr_data):
+            if row.get("UNUSED") or row.get("PARSE_ERROR"):
+                continue
+            table = row.get("TABLE_NO")
+            if table_number is not None and table != table_number:
+                continue
+            columns = row.get("COL_DATA") or []
+            if col >= len(columns):
+                continue
+            try:
+                value = OracleType(columns[col][2], data_type).value_string
+            except (ValueError, TypeError, IndexError, ArithmeticError):
+                continue
+            if value == search_string:
+                suffix = " (cluster key)" if row.get("CLUSTER_KEY") else (
+                    " (cluster table {0})".format(table) if row.get("CLUSTER_MEMBER") and
+                    table is not None else "")
+                print("Found at *kdbr[{0}]{1}".format(rowp, suffix))
+                found = True
+        if not found:
             print("Nothing")
 
 
@@ -1174,11 +1514,12 @@ class Rico(object):
         print("\tub4 kscnbas\t\t\t@28\t" + str(hex(ktbh_head[2]))
               + "\t\t[raw hex: " + hexlify(self.uint.pack(ktbh_head[2])) + "]")
         print("\tub2 kscnwrp\t\t\t@32\t" + str(hex(ktbh_head[3])))
-        print("  sb2 ktbbhict\t\t\t\t@36\t" + str(hex(ktbh_head[4])))
-        print("  ub1 ktbbhflg\t\t\t\t@38\t" + str(hex(ktbh_head[5])))
-        print("  ub1 ktbbhfsl\t\t\t\t@39\t" + str(hex(ktbh_head[6])))
-        print("  ub4 ktbbhfnx\t\t\t\t@40\t" + str(hex(ktbh_head[7])).ljust(8, ' ')
-              + "\t\t[raw hex: " + hexlify(self.uint.pack(ktbh_head[7])) + "]")
+        print("  ub1 ktbbhict\t\t\t\t@36\t" + str(hex(ktbh_head[4])))
+        print("  ub1 ktbbh byte 37\t\t\t@37\t" + str(hex(ktbh_head[5])))
+        print("  ub1 ktbbhflg\t\t\t\t@38\t" + str(hex(ktbh_head[6])))
+        print("  ub1 ktbbhfsl\t\t\t\t@39\t" + str(hex(ktbh_head[7])))
+        print("  ub4 ktbbhfnx\t\t\t\t@40\t" + str(hex(ktbh_head[8])).ljust(8, ' ')
+              + "\t\t[raw hex: " + hexlify(self.uint.pack(ktbh_head[8])) + "]")
 
         itl_pos = 44
         for i in range(self.current_block_desc["ITLS"]):
@@ -1259,7 +1600,13 @@ class Rico(object):
         header_dba = self.uint.unpack(self.block_data[4:8])[0]
         expected_dba = self.current_block_desc["DBA"]
         if header_dba not in (0, expected_dba):
-            problems.append("header DBA is {0}, expected {1}".format(hex(header_dba), hex(expected_dba)))
+            # PDB blocks store the relative file number in kcbh.rdba, while
+            # listfiles normally use the absolute CDB file number.
+            header_block = header_dba & (self.max_block - 1)
+            expected_block = expected_dba & (self.max_block - 1)
+            if header_block != expected_block:
+                problems.append("header DBA is {0}, expected block {1}".format(
+                    hex(header_dba), expected_block))
         current_sum, required_sum = self.checksum(False)
         if current_sum != required_sum and self.block_data[15] & 4:
             problems.append("checksum is {0}, required {1}".format(hex(current_sum), hex(required_sum)))
@@ -1383,6 +1730,220 @@ class Rico(object):
             start += 16
 
         print("\n<16 bytes per line>\n")
+
+    @staticmethod
+    def _block_checksum(data):
+        """Oracle little-endian XOR checksum, with chkval excluded."""
+        if len(data) % 2:
+            raise ValueError("Block size must be even")
+        value = 0
+        for offset in range(0, len(data), 2):
+            if offset != 16:
+                value ^= data[offset] | data[offset + 1] << 8
+        return value
+
+    def _heap_edit_layout(self, data, ignore_itl=False):
+        """Strict decoding for atomic heap and uncompressed cluster member edits."""
+        if len(data) != self.block_size or len(data) not in (2048, 4096, 8192, 16384, 32768):
+            raise ValueError("Unsupported or truncated block size")
+        if data[0] != 6 or data[20] != 1 or self.manual_offset:
+            raise ValueError("Column SET requires a data block without MANUALOFFSET")
+        if data[-4:] != bytes([data[14], data[0]]) + data[8:10]:
+            raise ValueError("Block tail does not match its header")
+        if data[15] & 4 and Struct('<H').unpack_from(data, 16)[0] != self._block_checksum(data):
+            raise ValueError("Invalid block checksum; validate the input before column SET")
+        itls = data[36]
+        if not 1 <= itls <= 255:
+            raise ValueError("Invalid ITL count")
+        base = 44 + 24 * itls
+        if base + 18 > len(data) - 4:
+            raise ValueError("ITL directory exceeds the block")
+        if data[38] & 0x30:
+            base += 8 + (Struct('<H').unpack_from(data, base + 4)[0] if data[38] & 0x20 else 0)
+        if base + 18 > len(data) - 4:
+            raise ValueError("KTB extension exceeds the block")
+        flag, ntab, nrows, frre, fsbo, fseo, avsp, tosp = Struct('<BBHhHHHH').unpack_from(data, base)
+        clustered = ntab > 1
+        if not 1 <= ntab <= 127 or flag not in (0, 1):
+            raise ValueError("Compressed, row-dependency or special data blocks are unsupported")
+        if not clustered and flag != 0:
+            raise ValueError("Special heap blocks are unsupported")
+        committed_itls = set()
+        for slot in range(itls):
+            pos = 44 + 24 * slot
+            flags = Struct('<H').unpack_from(data, pos + 16)[0]
+            has_xid = any(data[pos:pos + 8])
+            if not ignore_itl and (flags & 0x0fff or (has_xid and not flags & 0x8000)):
+                raise ValueError("Active or unclean ITL; clean out the block in Oracle first")
+            if has_xid and flags & 0x8000:
+                committed_itls.add(slot + 1)
+        directory = base + 14 + 4 * ntab
+        if fsbo != 14 + 4 * ntab + 2 * nrows or not directory + 2 * nrows <= base + fseo <= len(data) - 4:
+            raise ValueError("Invalid data directory/free-space boundaries")
+        table_by_slot = {}
+        next_slot = 0
+        for table in range(ntab):
+            first, count = Struct('<HH').unpack_from(data, base + 14 + 4 * table)
+            if first != next_slot or first + count > nrows:
+                raise ValueError("kdbt does not partition the row directory")
+            table_by_slot.update((slot, table) for slot in range(first, first + count))
+            next_slot += count
+        if next_slot != nrows:
+            raise ValueError("kdbt does not cover the row directory")
+        pointers = [Struct('<h').unpack_from(data, directory + 2 * slot)[0] for slot in range(nrows)]
+        free = set()
+        link = frre
+        while link != -1:
+            if link < 0 or link >= nrows or link in free:
+                raise ValueError("Invalid or cyclic free row-slot chain")
+            free.add(link)
+            link = pointers[link]
+        rows = {}
+        for slot, pointer in enumerate(pointers):
+            if slot in free:
+                continue
+            start = base + pointer
+            if pointer < fseo or start + 3 > len(data) - 4:
+                raise ValueError("Invalid row pointer in kdbr[{0}]".format(slot))
+            row_flag = data[start]
+            table = table_by_slot[slot]
+            if (not clustered and row_flag != 0x2c or
+                    clustered and (row_flag != 0xac if table == 0 else
+                                   row_flag not in (0x4c, 0x6c, 0x7c))):
+                raise ValueError("kdbr[{0}] is deleted, chained, migrated or otherwise unsupported".format(slot))
+            if not ignore_itl and data[start + 1] != 0 and data[start + 1] not in committed_itls:
+                raise ValueError("Unresolved row lock in kdbr[{0}]; clean out the block in Oracle first".format(slot))
+            deleted = row_flag == 0x7c
+            ncols = 0 if deleted else data[start + 2]
+            if ncols >= 254:
+                raise ValueError("Extended column counts are unsupported for column SET")
+            pos = start + (19 if row_flag == 0xac else 10 if row_flag == 0x4c
+                           else 4 if clustered else 3)
+            if pos > len(data) - 4:
+                raise ValueError("Truncated row header")
+            columns = []
+            for col in range(ncols):
+                if pos >= len(data) - 4:
+                    raise ValueError("Truncated column length")
+                field = pos
+                length = data[pos]
+                pos += 1
+                if length == 255:
+                    length = 0
+                elif length == 254:
+                    if pos + 2 > len(data) - 4:
+                        raise ValueError("Truncated extended column length")
+                    length = Struct('<H').unpack_from(data, pos)[0]
+                    pos += 2
+                elif length >= 251:
+                    raise ValueError("Reserved column length marker")
+                pos += length
+                if pos > len(data) - 4:
+                    raise ValueError("Column exceeds the block tail")
+                columns.append((field, pos))
+            rows[slot] = {"start": start, "end": pos, "columns": columns,
+                          "table": table, "flag": row_flag, "deleted": deleted}
+        physical = sorted(rows, key=lambda slot: rows[slot]['start'])
+        previous_end = base + fseo
+        for slot in physical:
+            row = rows[slot]
+            if row['start'] < previous_end:
+                raise ValueError("Overlapping data rows")
+            previous_end = row['end']
+        packable_free = len(data) - 4 - (base + fsbo) - sum(
+            row['end'] - row['start'] for row in rows.values())
+        deleted_headers = sum(row['end'] - row['start'] for row in rows.values()
+                              if row['deleted'])
+        if avsp > tosp or tosp != packable_free + deleted_headers or fseo - fsbo > packable_free:
+            raise ValueError("Data free-space accounting is inconsistent")
+        return {"base": base, "directory": directory, "fsbo": fsbo, "fseo": fseo,
+                "avsp": avsp, "tosp": tosp, "rows": rows, "physical": physical,
+                "clustered": clustered, "packable_free": packable_free}
+
+    @staticmethod
+    def _encode_heap_column(value):
+        if value is None or value == b'':
+            return b'\xff'
+        if not isinstance(value, bytes):
+            raise TypeError("Column value must be bytes or None")
+        if len(value) > 65535:
+            raise ValueError("Column is too long for a heap row piece")
+        prefix = bytes([len(value)]) if len(value) <= 250 else b'\xfe' + Struct('<H').pack(len(value))
+        return prefix + value
+
+    def set_heap_column(self, slot, column, value):
+        """Build, validate and install one resized block image; disk writes use SAVE."""
+        self.require_block()
+        if not self.edit_mode:
+            raise RuntimeError("Column SET requires edit mode. Type: set mode edit")
+        old = self.block_data
+        layout = self._heap_edit_layout(old, ignore_itl=self.force_edit)
+        rows = layout['rows']
+        if slot not in rows:
+            raise ValueError("Row slot is absent or unused")
+        row = rows[slot]
+        if layout['clustered'] and row['table'] == 0:
+            raise ValueError("Cluster-key rows cannot be changed with column SET")
+        if row['flag'] not in (0x2c, 0x6c):
+            raise ValueError("Column SET requires a complete, non-deleted row piece")
+        if column is None:
+            if len(row['columns']) != 1:
+                raise ValueError("Use *kdbr[n].colN for a multi-column row")
+            column = 0
+        if not 0 <= column < len(row['columns']):
+            raise ValueError("Column is absent from this row piece (including omitted trailing NULLs)")
+        start, end = row['columns'][column]
+        field = self._encode_heap_column(value)
+        if old[start:end] == field:
+            print("Column already has this value. Nothing changed.")
+            return
+        replacement = old[row['start']:start] + field + old[end:row['end']]
+        delta = len(replacement) - (row['end'] - row['start'])
+        available = min(layout['avsp'], layout['packable_free'])
+        if delta > available:
+            raise ValueError("Not enough space in this block: need {0} extra bytes, available {1}; row migration is unsupported".format(delta, available))
+        candidate = bytearray(old)
+        new_offsets = {}
+        if delta == 0:
+            candidate[start:end] = field
+        else:
+            # Pack against the fixed tail in physical order, retaining every slot
+            # number (and hence ROWID). Never infer a row length from its neighbour.
+            candidate[layout['base'] + layout['fsbo']:-4] = bytes(
+                len(old) - 4 - layout['base'] - layout['fsbo'])
+            cursor = len(old) - 4
+            for number in reversed(layout['physical']):
+                item = rows[number]
+                payload = replacement if number == slot else old[item['start']:item['end']]
+                cursor -= len(payload)
+                candidate[cursor:cursor + len(payload)] = payload
+                Struct('<H').pack_into(candidate, layout['directory'] + number * 2, cursor - layout['base'])
+                new_offsets[number] = cursor
+            Struct('<HHH').pack_into(candidate, layout['base'] + 8,
+                                     cursor - layout['base'], layout['avsp'] - delta, layout['tosp'] - delta)
+        Struct('<H').pack_into(candidate, 16, self._block_checksum(candidate))
+        candidate = bytes(candidate)
+        checked = self._heap_edit_layout(candidate, ignore_itl=self.force_edit)
+        # Parse in an isolated object, so even a display-decoder failure cannot
+        # leave bytes and cached offsets from two different block images.
+        staged = Rico()
+        staged.block_size = self.block_size
+        staged.block_data = candidate
+        staged.current_block_desc = dict(self.current_block_desc)
+        staged.parse_block()
+        for number, item in checked['rows'].items():
+            if staged.kdbr_data[number].get('PARSE_ERROR'):
+                raise ValueError("Edited block failed row decoder validation")
+        self.block_data = candidate
+        for name in ('current_block_desc', 'kdbr', 'kdbr_data', 'min_rowdata', 'max_rowdata',
+                     'offset_mod', 'index_header', 'index_offsets', 'index_entries', 'index_logical_entries'):
+            setattr(self, name, getattr(staged, name))
+        self.current_rowp = slot
+        self.current_offset = checked['rows'][slot]['columns'][column][0]
+        self.dirty = True
+        moved = sum(offset != rows[number]['start'] for number, offset in new_offsets.items())
+        print("kdbr[{0}].col{1}: row size {2} -> {3}, moved rows {4}, free bytes {5} -> {6}; checksum updated. Use SAVE to write.".format(
+            slot, column, row['end'] - row['start'], len(replacement), moved, layout['avsp'], checked['avsp']))
 
     def modify(self, hex_string, byte_string, confirmed=None):
         self.require_block()
@@ -1520,14 +2081,16 @@ class Rico(object):
 
 COMMAND_HELP = """BBED-compatible commands:
   SET DBA file,block | SET FILE file | SET BLOCK block | SET OFFSET offset
-  SET COUNT count | SET BLOCKSIZE size | SET MODE BROWSE|EDIT
+  SET COUNT count | SET BLOCKSIZE size | SET MODE BROWSE|EDIT|EDIT FORCE
   SET IBASE DEC|HEX|OCT | SET OBASE DEC|HEX|OCT | SET WIDTH width
+  SET *kdbr[row].colN = "text" | X'hex' | NULL  (zero-based, heap/cluster member)
+  SELECT [TABLE n] [WHERE] colN=c|n|t:value
   SHOW [parameter] | INFO
   DUMP [/V] [DBA file,block] [OFFSET offset] [COUNT count]
   MAP
   PRINT [kcbh|ktbbh|kdbh|kdbt|kdbr|kdbr[n]|*kdbr[n]|kdxle|kdxbr]
-  PRINT [kd_off|kd_off[n]|*kd_off[n]|tailchk]
-  EXAMINE /X|/C|/D|/U|/O|/r<types> [OFFSET offset] [COUNT count]
+  PRINT [kd_off|kd_off[n]|*kd_off[n]|index_entries|*index_entry[n]|tailchk]
+  EXAMINE /X|/C|/D|/U|/O|/r[types] [OFFSET offset] [COUNT count]
   FIND /X hex | FIND /C string
   COPY TO DBA file,block | COPY FILE file BLOCK block
   MODIFY -H hex | MODIFY -S string
@@ -1597,7 +2160,30 @@ def _select_location(rico, file_id, block_id):
         rico.get_block(file_id, block_id)
 
 
-def execute_command(rico, command, confirm_modify=None):
+def execute_command(rico, command, confirm_modify=None, strict_verify=False):
+    assignment = re.fullmatch(
+        r'\s*set\s+\*kdbr\[(\d+)\](?:\.col(?:\[(\d+)\]|(\d+)))?\s*=\s*(.*?)\s*',
+        command, re.IGNORECASE | re.DOTALL)
+    if assignment:
+        slot, bracket_column, named_column, literal = assignment.groups()
+        hex_value = re.fullmatch(r"[xX]'([0-9a-fA-F]*)'", literal)
+        if literal.upper() == 'NULL':
+            value = None
+        elif hex_value:
+            try:
+                value = unhexlify(hex_value.group(1))
+            except ValueError:
+                raise ValueError("Hex column value must contain complete byte pairs")
+        elif len(literal) >= 2 and literal[0] in ('\"', "'") and literal[-1] == literal[0]:
+            parts = shlex.split(literal)
+            if len(parts) != 1:
+                raise ValueError("Column SET requires exactly one quoted value")
+            value = text_to_bytes(parts[0])
+        else:
+            raise ValueError("Column SET value must be quoted text, X'hex' or NULL")
+        column = bracket_column if bracket_column is not None else named_column
+        rico.set_heap_column(int(slot), int(column) if column is not None else None, value)
+        return True
     tokens = shlex.split(command)
     if not tokens:
         return True
@@ -1607,6 +2193,10 @@ def execute_command(rico, command, confirm_modify=None):
         return False
     if verb in ("help", "?"):
         print(COMMAND_HELP)
+    elif verb == "genpwd":
+        if len(tokens) != 2:
+            raise ValueError('Usage: GENPWD password (quote passwords containing spaces)')
+        print(generate_oracle_password_verifiers(tokens[1]))
     elif verb == "show":
         rico.show(tokens[1] if len(tokens) > 1 else None)
     elif verb == "info":
@@ -1634,9 +2224,13 @@ def execute_command(rico, command, confirm_modify=None):
         elif parameter == "manualoffset":
             rico.manual_offset = _parse_number(rico, value)
         elif parameter == "mode":
-            if value.lower() not in ("browse", "edit"):
-                raise ValueError("MODE must be BROWSE or EDIT")
+            if value.lower() not in ("browse", "edit") or len(tokens) > 4 or (
+                    len(tokens) == 4 and (value.lower() != "edit" or tokens[3].lower() != "force")):
+                raise ValueError("MODE must be BROWSE, EDIT or EDIT FORCE")
             rico.edit_mode = value.lower() == "edit"
+            rico.force_edit = len(tokens) == 4
+            if rico.force_edit:
+                print("FORCE mode: ITL and row-lock checks disabled for column SET. Use an offline copy.")
         elif parameter in ("ibase", "obase"):
             base = _parse_number(rico, value)
             if base not in (8, 10, 16):
@@ -1676,7 +2270,11 @@ def execute_command(rico, command, confirm_modify=None):
     elif verb == "verify":
         file_id, block_id, _, _ = _location_from_tokens(rico, tokens[1:])
         _select_location(rico, file_id, block_id)
-        rico.verify()
+        if strict_verify:
+            rico.parse_block()
+        verified = rico.verify()
+        if strict_verify and not verified:
+            raise ValueError("Block verification failed; session stopped")
     elif verb == "copy":
         file_id, block_id, _, _ = _location_from_tokens(rico, tokens[1:])
         if file_id is None or block_id is None:
@@ -1724,10 +2322,16 @@ def execute_command(rico, command, confirm_modify=None):
             rico.find(file_id, block_id, data_object_id, search_string, search_hex, search_xo)
     elif verb == "select":
         if len(tokens) == 1:
-            print("Usage: SELECT col0=c:value")
+            print("Usage: SELECT [TABLE n] [WHERE] colN=c|n|t:value")
         else:
-            where, what = command[len(tokens[0]):].strip().split("=", 1)
-            rico.select(where, what)
+            query = re.fullmatch(
+                r"\s*select\s+(?:table\s+(\d+)\s+)?(?:where\s+)?col(\d+)\s*=\s*([cnt]):(.*?)\s*",
+                command, re.IGNORECASE | re.DOTALL)
+            if not query or not query.group(4):
+                raise ValueError("Usage: SELECT [TABLE n] [WHERE] colN=c|n|t:value")
+            table, col, data_type, value = query.groups()
+            rico.select(int(col), data_type.lower(), value,
+                        int(table) if table is not None else None)
     else:
         raise ValueError("Unknown command: " + tokens[0] + ". Type HELP for a command list.")
     return True

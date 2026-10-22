@@ -8,6 +8,8 @@ mod block_organizer;
 mod buffer_organizer;
 mod oracle_block;
 mod oracle_decoder;
+mod plsql_redo;
+mod redo;
 
 /// Tool for extracting raw data from datafiles
 #[derive(Parser, Debug)]
@@ -31,6 +33,8 @@ struct Params {
     action: String,
     workdir: String,
     data_files: Vec<String>,
+    #[serde(default)]
+    redo: Option<plsql_redo::Options>,
 }
 
 fn read_params(fname: &str) -> Params {
@@ -45,7 +49,16 @@ fn main() {
     if args.manual_string == "NO" {
         let params = read_params(&args.param_file);
 
-        if params.action == "consolidate objects" {
+        if params.action == "recover plsql from redo" {
+            let result = params
+                .redo
+                .ok_or_else(|| "Missing redo options".to_string())
+                .and_then(|options| plsql_redo::run(&params.workdir, &params.data_files, options));
+            if let Err(error) = result {
+                eprintln!("PL/SQL redo recovery: {}", error);
+                std::process::exit(1);
+            }
+        } else if params.action == "consolidate objects" {
             for f in params.data_files {
                 block_organizer::consolidate_objects_from_file(
                     f,

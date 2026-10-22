@@ -112,6 +112,49 @@ class Rico3Test(unittest.TestCase):
         finally:
             os.unlink(external.name)
 
+    def redo_args(self, **options):
+        redo = {"source_object_id": 377, "source_data_object_id": 377,
+                "container_id": 3, "object_ids": [76251]}
+        redo.update(options)
+        return {"action": "recover_plsql_from_redo", "workdir": self.tempdir.name,
+                "data_files": [self.datafile], "allow_disk_writes": True, "redo": redo}
+
+    @patch("skipper_mcp.tools.rico3.run_external")
+    def test_redo_recovery_passes_options_and_reports_output_directory(self, runner):
+        captured = {}
+        runner.side_effect = self._capture_params(captured)
+        result = execute(self.redo_args(start_scn=7696865, end_scn=7696865))
+        self.assertEqual(captured["action"], "recover plsql from redo")
+        self.assertEqual(captured["redo"]["object_ids"], [76251])
+        self.assertEqual(captured["redo"]["start_scn"], 7696865)
+        self.assertIn(os.path.join(self.tempdir.name, "plsql-recovery"), result)
+        param_file = runner.call_args.args[0][-1]
+        self.assertFalse(os.path.exists(param_file))
+
+    @patch("skipper_mcp.tools.rico3.run_external")
+    def test_redo_rejects_invalid_options_before_starting_process(self, runner):
+        cases = [{"source_object_id": 0}, {"container_id": True},
+                 {"object_ids": [True]}, {"object_ids": "76251"},
+                 {"start_scn": 10, "end_scn": 9}, {"max_images": 0},
+                 {"output_dir": "../outside"}, {"output_dir": "/tmp/outside"},
+                 {"output_dir": "."}, {"unknown": 1}]
+        for options in cases:
+            with self.subTest(options=options), self.assertRaises(ToolError):
+                execute(self.redo_args(**options))
+        args = self.redo_args()
+        args["allow_disk_writes"] = False
+        with self.assertRaises(ToolError):
+            execute(args)
+        runner.assert_not_called()
+
+    @patch("skipper_mcp.tools.rico3.run_external")
+    def test_redo_preserves_existing_output(self, runner):
+        output = os.path.join(self.tempdir.name, "plsql-recovery")
+        os.mkdir(output)
+        with self.assertRaisesRegex(ToolError, "already exists"):
+            execute(self.redo_args())
+        runner.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

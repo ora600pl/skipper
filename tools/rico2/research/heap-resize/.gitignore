@@ -1,0 +1,3 @@
+# Keep the upstream validation evidence with the fixture documentation.
+!dbverify-examples.log
+!native-sql.log

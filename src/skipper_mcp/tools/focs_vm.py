@@ -167,7 +167,8 @@ def search(arguments):
     binary = _binary_path()
     command = [binary, "--pid", str(pid), "--memory-size", str(memory_size)]
     if pattern_type == "string":
-        command.extend(["--string-pattern", pattern])
+        encoded_pattern = " ".join("{0:02x}".format(byte) for byte in pattern.encode("utf-8"))
+        command.extend(["--hex-pattern", encoded_pattern])
     else:
         command.extend(["--hex-pattern", pattern])
     command.extend(["--parallel", str(parallel), "--buffer", str(buffer_size)])

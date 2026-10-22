@@ -1,9 +1,10 @@
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from skipper_mcp.registry import ToolError
-from skipper_mcp.tools.focs_vm import _binary_path, _run, parse_size, resolve_memory_size
+from skipper_mcp.tools.focs_vm import _binary_path, _run, parse_size, resolve_memory_size, search
 
 
 MAPS = """\
@@ -51,6 +52,14 @@ class FocsVmTest(unittest.TestCase):
             1024,
         )
         self.assertEqual(output, "Offset: 42")
+
+    @patch("skipper_mcp.tools.focs_vm.resolve_memory_size", return_value=(4096, [4096]))
+    @patch("skipper_mcp.tools.focs_vm._run", return_value="Offset: 42")
+    def test_reserved_string_is_searched_as_literal_utf8(self, runner, resolver):
+        search({"pid": 1234, "pattern": "0xFF"})
+        command = runner.call_args.args[0]
+        self.assertNotIn("--string-pattern", command)
+        self.assertEqual(command[command.index("--hex-pattern") + 1], "30 78 46 46")
 
 
 if __name__ == "__main__":

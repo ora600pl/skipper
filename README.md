@@ -92,14 +92,13 @@ cargo --version
 
 ### 4. Build the native tools
 
-Build release binaries. `focs_vm` uses its committed lock file; the new tool
-sources currently resolve their dependency versions from their manifests:
+Build release binaries using the committed dependency lock files:
 
 ```bash
 cd /home/oracle/skipper
 cargo build --locked --manifest-path tools/focs_vm/Cargo.toml --release
-cargo build --manifest-path tools/focs_file/Cargo.toml --release
-cargo build --manifest-path tools/rico3/Cargo.toml --release
+cargo build --locked --manifest-path tools/focs_file/Cargo.toml --release
+cargo build --locked --manifest-path tools/rico3/Cargo.toml --release
 test -x tools/focs_vm/target/release/focs_vm
 test -x tools/focs_file/target/release/focs_file
 test -x tools/rico3/target/release/rico3
@@ -363,7 +362,8 @@ The adapter accepts the complete interactive command set: `INFO`, `SHOW`,
 [`tools/rico2/README.md`](tools/rico2/README.md) for syntax and block structure
 details.
 
-`MODIFY` and `ASSIGN` require `"confirm_modifications": true`; this replaces the
+`MODIFY`, `ASSIGN`, and column assignments such as `SET *kdbr[0].col1="text"`
+require `"confirm_modifications": true`; for byte patches this replaces the
 interactive `Y/N` prompt. Commands that immediately write a data file (`SAVE`,
 `COPY`, `REVERT`, and `DUPA`) additionally require
 `"allow_disk_writes": true`. RICO2 still requires `SET MODE EDIT` where the
@@ -391,9 +391,83 @@ database. Use write commands only on verified backups or isolated laboratory
 copies. A fresh RICO2 session is created for every MCP call; put dependent
 commands in one array.
 
+The following named tools expose common workflows with typed arguments:
+
+| Tool | Purpose |
+|---|---|
+| `rico2_inspect_block` | Map and verify a block; inspect headers, row slots, physical `kd_off` slots, or logical `index_entries` |
+| `rico2_read_row` | Decode a zero-based heap/cluster `row_slot`; optionally supply `column_types`, e.g. `ncc` for NUMBER/text/text |
+| `rico2_select_rows` | Match a zero-based `column` using `value` and `value_type` (`c`, `n`, `t`); optionally filter by zero-based `table_number` from `kdbt` |
+| `rico2_set_column` | Resize one heap/cluster member column, update the checksum, verify and optionally save/reload |
+
+All four take `listfile`, `file_id`, and `block_id`. For example, call
+`rico2_set_column` on an offline copy of the bundled `HR.EMPLOYEES2` fixture:
+
+```json
+{
+  "listfile": "/var/tmp/employee-copy/listfile.txt",
+  "file_id": 12,
+  "block_id": 45699,
+  "row_slot": 0,
+  "column": 1,
+  "string_value": "XXXX",
+  "dry_run": true
+}
+```
+
+Use exactly one of `string_value` (UTF-8), `hex_value` (raw column bytes), or
+`set_null=true`. Empty text/hex has Oracle empty-string/NULL semantics. The default
+`dry_run=true` edits only the session buffer. After reviewing that result, repeat
+with `dry_run=false` to save and reload the copy. The named tool selects edit mode
+and handles the command-level confirmations internally. It stops on command or
+verification failures before subsequent commands, including `SAVE`.
+
+`force=true` explicitly skips ITL/row-lock checks; structural checks remain active.
+Cluster-key edits, row migration, absent columns, and insufficient space are
+rejected. Coordinates are specific to the lab fixture. The tool neither creates a
+backup nor coordinates raw writes with a running database.
+
+The generic `rico2` interface also accepts `SET MODE EDIT FORCE`,
+`SELECT TABLE n WHERE colN=c|n|t:value`, `PRINT index_entries`, and
+`PRINT *index_entry[n]`. `PRINT` and bare `EXAMINE /r` infer values heuristically;
+use explicit decoders where column types are known. Generic `VERIFY` retains its
+diagnostic behavior; the named workflows treat verification failure as an error.
+See [the vendored revision and local integration changes](tools/rico2/UPSTREAM.md).
+Restart the server and reconnect the MCP client after installing the changes.
+
+### Recover PL/SQL source images from copied redo
+
+The `rico3` action `recover_plsql_from_redo` exposes the upstream offline recovery
+engine. This example uses identifiers from the bundled laboratory archive:
+
+```json
+{
+  "action": "recover_plsql_from_redo",
+  "workdir": "/var/tmp/recovery",
+  "data_files": ["/home/oracle/skipper/tools/rico3/tests/fixtures/plsql_redo/overwrite.arc"],
+  "redo": {
+    "source_object_id": 377,
+    "source_data_object_id": 377,
+    "container_id": 3,
+    "object_ids": [76251],
+    "output_dir": "plsql-recovery"
+  },
+  "allow_disk_writes": true
+}
+```
+
+`workdir` must already exist. `output_dir` is a new directory name within it;
+existing output is rejected. Optional `start_scn` and `end_scn` are inclusive;
+`max_images` defaults to 1,000,000. The tool produces `report.json`, `images.jsonl`
+and source candidates, without connecting to Oracle or executing recovered code.
+Use input copies from one database, RESETLOGS incarnation and redo thread per run.
+Images do not establish commit status or prove that the source tail is complete.
+Review the report before using a recovered candidate. See the
+[vendor documentation](tools/rico3/README.md) for format support and limitations.
+
 ### Recover Oracle blocks with RICO3
 
-The `rico3` adapter exposes all actions of the bundled recovery engine. To scan
+The `rico3` adapter exposes all six actions of the bundled recovery engine. To scan
 one or more datafiles and append recognized blocks to per-object `.dat` files:
 
 ```json
@@ -944,8 +1018,8 @@ cd /home/oracle/skipper
 git pull --ff-only
 source "$HOME/.cargo/env"
 cargo build --locked --manifest-path tools/focs_vm/Cargo.toml --release
-cargo build --manifest-path tools/focs_file/Cargo.toml --release
-cargo build --manifest-path tools/rico3/Cargo.toml --release
+cargo build --locked --manifest-path tools/focs_file/Cargo.toml --release
+cargo build --locked --manifest-path tools/rico3/Cargo.toml --release
 PYTHONPATH=src /usr/bin/python3.12 -m unittest discover -s tests -v
 sudo systemctl restart skipper-mcp.service
 curl --fail http://127.0.0.1:6751/health
@@ -957,7 +1031,16 @@ Run all tests from the repository root:
 
 ```bash
 PYTHONPATH=src /usr/bin/python3.12 -m unittest discover -s tests -v
+/usr/bin/python3.12 -m unittest discover -s tools/rico2 -v
+cargo test --locked --manifest-path tools/focs_file/Cargo.toml
+cargo test --locked --manifest-path tools/focs_vm/Cargo.toml
+cargo test --locked --manifest-path tools/rico3/Cargo.toml
 ```
+
+After building the release binaries, run `scripts/smoke_integrations.py` as the
+service user on the MCP server host. It exercises RICO2, RICO3 and FOCS through
+HTTP using disposable fixtures. See the
+[0.3.0 validation record](deploy/VALIDATION-20261022.md) for results and limits.
 
 Tool adapters live in `src/skipper_mcp/tools/`. A new adapter defines its handler
 and a `register(registry)` function, and is then imported by
