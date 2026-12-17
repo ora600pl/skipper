@@ -1,19 +1,26 @@
 #!/usr/bin/env python3
-"""Offline parser and unwrapper for Oracle's pre-10g PL/SQL wrap format.
+"""PUN — PL/SQL Universal Unwrapper.
 
-The 9i format is a textual serialization of Oracle's DIANA/IDL tree.  It is
-not the Base64/substitution format used by Oracle 10g and newer.
+PUN reconstructs Oracle 7/8/9i DIANA/IDL serialization and Oracle 10g+
+Base64/substitution/zlib wrapped source without a database connection.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import collections
 import dataclasses
 import pathlib
 import re
+import statistics
 import sys
+import zlib
 from typing import Sequence
+
+
+__version__ = "0.2.0"
 
 
 NODE_NAMES = (
@@ -57,6 +64,47 @@ NODE_NAMES = (
     "D_AN_ALTER D_CASE_EXP D_COALESCE D_ELAB D_IMPL_BODY D_NULLIF D_PIPE "
     "D_SQL_STMT D_SUBPROG_PROP VTABLE_ENTRY"
 ).split()
+
+
+# Oracle 10g and newer wrappers use this fixed byte substitution after Base64
+# encoding.  The table is public and is intentionally kept here so the tool
+# remains fully offline (see NOTICE for attribution).
+ORACLE_10G_CHARMAP = bytes(
+    (
+        0x3D, 0x65, 0x85, 0xB3, 0x18, 0xDB, 0xE2, 0x87,
+        0xF1, 0x52, 0xAB, 0x63, 0x4B, 0xB5, 0xA0, 0x5F,
+        0x7D, 0x68, 0x7B, 0x9B, 0x24, 0xC2, 0x28, 0x67,
+        0x8A, 0xDE, 0xA4, 0x26, 0x1E, 0x03, 0xEB, 0x17,
+        0x6F, 0x34, 0x3E, 0x7A, 0x3F, 0xD2, 0xA9, 0x6A,
+        0x0F, 0xE9, 0x35, 0x56, 0x1F, 0xB1, 0x4D, 0x10,
+        0x78, 0xD9, 0x75, 0xF6, 0xBC, 0x41, 0x04, 0x81,
+        0x61, 0x06, 0xF9, 0xAD, 0xD6, 0xD5, 0x29, 0x7E,
+        0x86, 0x9E, 0x79, 0xE5, 0x05, 0xBA, 0x84, 0xCC,
+        0x6E, 0x27, 0x8E, 0xB0, 0x5D, 0xA8, 0xF3, 0x9F,
+        0xD0, 0xA2, 0x71, 0xB8, 0x58, 0xDD, 0x2C, 0x38,
+        0x99, 0x4C, 0x48, 0x07, 0x55, 0xE4, 0x53, 0x8C,
+        0x46, 0xB6, 0x2D, 0xA5, 0xAF, 0x32, 0x22, 0x40,
+        0xDC, 0x50, 0xC3, 0xA1, 0x25, 0x8B, 0x9C, 0x16,
+        0x60, 0x5C, 0xCF, 0xFD, 0x0C, 0x98, 0x1C, 0xD4,
+        0x37, 0x6D, 0x3C, 0x3A, 0x30, 0xE8, 0x6C, 0x31,
+        0x47, 0xF5, 0x33, 0xDA, 0x43, 0xC8, 0xE3, 0x5E,
+        0x19, 0x94, 0xEC, 0xE6, 0xA3, 0x95, 0x14, 0xE0,
+        0x9D, 0x64, 0xFA, 0x59, 0x15, 0xC5, 0x2F, 0xCA,
+        0xBB, 0x0B, 0xDF, 0xF2, 0x97, 0xBF, 0x0A, 0x76,
+        0xB4, 0x49, 0x44, 0x5A, 0x1D, 0xF0, 0x00, 0x96,
+        0x21, 0x80, 0x7F, 0x1A, 0x82, 0x39, 0x4F, 0xC1,
+        0xA7, 0xD7, 0x0D, 0xD1, 0xD8, 0xFF, 0x13, 0x93,
+        0x70, 0xEE, 0x5B, 0xEF, 0xBE, 0x09, 0xB9, 0x77,
+        0x72, 0xE7, 0xB2, 0x54, 0xB7, 0x2A, 0xC7, 0x73,
+        0x90, 0x66, 0x20, 0x0E, 0x51, 0xED, 0xF8, 0x7C,
+        0x8F, 0x2E, 0xF4, 0x12, 0xC6, 0x2B, 0x83, 0xCD,
+        0xAC, 0xCB, 0x3B, 0xC4, 0x4E, 0xC0, 0x69, 0x36,
+        0x62, 0x02, 0xAE, 0x88, 0xFC, 0xAA, 0x42, 0x08,
+        0xA6, 0x45, 0x57, 0xD3, 0x9A, 0xBD, 0xE1, 0x23,
+        0x8D, 0x92, 0x4A, 0x11, 0x89, 0x74, 0x6B, 0x91,
+        0xFB, 0xFE, 0xC9, 0x01, 0xEA, 0x1B, 0xF7, 0xCE,
+    )
+)
 
 
 class ParseError(ValueError):
@@ -158,6 +206,18 @@ class WrappedUnit:
         )
 
 
+@dataclasses.dataclass(frozen=True)
+class Base64WrappedUnit:
+    declaration: str
+    db_version: str
+    object_type: int
+    unwrapped_length: int
+    wrapped_length: int
+    source: str
+    start_line: int
+    end_line: int
+
+
 class UnwrapError(RuntimeError):
     """Raised when a parsed DIANA construct cannot be rendered."""
 
@@ -247,7 +307,16 @@ class DianaRenderer:
             return self._quote_string(node.lexeme() or "")
         if name in {"D_NULL_A", "D_NULL_C"}:
             return "NULL"
-        if name in {"DS_APPLY", "DS_EXP", "DS_ID", "DS_NAME", "DS_PARAM"}:
+        if name == "D_ALL":
+            return "*"
+        if name in {
+            "DS_APPLY",
+            "DS_EXP",
+            "DS_ID",
+            "DS_NAME",
+            "DS_PARAM",
+            "DS_P_ASS",
+        }:
             return self._list_expr(node)
         if name == "D_CONSTR":
             base = self._child_expr(node, 0)
@@ -273,6 +342,47 @@ class DianaRenderer:
             return f"{self._child_expr(node, 0)}..{self._child_expr(node, 1)}"
         if name == "D_AGGREG":
             return self._list_expr(node)
+        if name == "D_INDEX":
+            return f" INDEX BY {self._child_expr(node, 0)}"
+        if name == "D_ARRAY":
+            ranges = node.child(0)
+            range_nodes = ranges.list_nodes() if ranges else []
+            element_type = self._child_expr(node, 1)
+            if node.attr(4) == 2:
+                size = ""
+                if range_nodes:
+                    range_node = range_nodes[0]
+                    size = (
+                        self._child_expr(range_node, 1)
+                        if range_node.name == "D_RANGE"
+                        else self.expr(range_node)
+                    )
+                return f"VARRAY({size}) OF {element_type}"
+            indexes = "".join(self.expr(item) for item in range_nodes)
+            return f"TABLE OF {element_type}{indexes}"
+        if name == "D_R_":
+            fields = []
+            for field in node.list_nodes():
+                rendered = self.declaration(field)
+                fields.extend(line.rstrip(";") for line in rendered if line)
+            if not fields:
+                return "RECORD ()"
+            return "RECORD (\n" + ",\n".join(
+                "  " + field for field in fields
+            ) + "\n)"
+        if name in {"D_VAR", "D_CONSTA"}:
+            identifiers = self._child_expr(node, 0)
+            constant = " CONSTANT" if name == "D_CONSTA" else ""
+            text = f"{identifiers}{constant} {self._child_expr(node, 1)}"
+            default = node.child(2)
+            pool_offset = node.attr(2)
+            if (
+                default
+                and 0 < pool_offset < len(node.unit.parts[5])
+                and node.unit.parts[5][pool_offset]
+            ):
+                text += f" := {self.expr(default)}"
+            return text
         if name == "D_ASSOC":
             return f"{self._child_expr(node, 0)} => {self._child_expr(node, 1)}"
         if name == "D_IN_BIND":
@@ -320,6 +430,32 @@ class DianaRenderer:
             return f"{callee}({argument})"
         if name == "Q_ALIAS_":
             return f"{self._child_expr(node, 0)} {self._child_expr(node, 1)}"
+        if name == "QI_CURSO":
+            return node.lexeme() or ""
+        if name == "Q_ORDER_":
+            direction = {1: " ASC", 2: " DESC"}.get(node.attr(0), "")
+            return self._child_expr(node, 1) + direction
+        if name == "Q_SUBQUE":
+            query = node.child(0)
+            if not query:
+                return self._unknown(node, "subquery")
+            text = self._query(query)
+            order = node.child(3)
+            if order and order.list_values():
+                text += f"\nORDER BY {self.expr(order)}"
+            return f"({text})"
+        if name in {"Q_SQL_ST", "Q_DSQL_ST"}:
+            sequence = 1 if name == "Q_SQL_ST" else 0
+            statement = node.child(sequence)
+            if statement and statement.name == "Q_SELECT":
+                return "(" + self._select(statement)[0].removesuffix(";") + ")"
+            return self._unknown(node, "SQL expression")
+        if name == "Q_CURSOR":
+            params = node.child(0)
+            if not params:
+                return ""
+            rendered = [self._parameter(param) for param in params.list_nodes()]
+            return "(" + ", ".join(rendered) + ")" if rendered else ""
         if name == "D_FOR":
             return (
                 f"FOR {self._child_expr(node, 0)} IN "
@@ -327,6 +463,8 @@ class DianaRenderer:
             )
         if name == "D_WHILE":
             return f"WHILE {self._child_expr(node, 0)}"
+        if name == "Q_CONNEC":
+            return f"CONNECT BY {self._child_expr(node, 0)}"
         if name == "DS_USING_BIND":
             return self._list_expr(node)
 
@@ -346,7 +484,12 @@ class DianaRenderer:
             f"{self._child_expr(node, 1)}"
         )
         default = node.child(2)
-        if default:
+        pool_offset = node.attr(2)
+        if (
+            default
+            and 0 < pool_offset < len(node.unit.parts[5])
+            and node.unit.parts[5][pool_offset]
+        ):
             result += f" DEFAULT {self.expr(default)}"
         return result
 
@@ -392,7 +535,12 @@ class DianaRenderer:
             constant = " CONSTANT" if name == "D_CONSTA" else ""
             text = f"{identifiers}{constant} {self._child_expr(node, 1)}"
             default = node.child(2)
-            if default:
+            pool_offset = node.attr(2)
+            if (
+                default
+                and 0 < pool_offset < len(node.unit.parts[5])
+                and node.unit.parts[5][pool_offset]
+            ):
                 text += f" := {self.expr(default)}"
             return [text + ";"]
         if name == "D_EXCEPT":
@@ -409,6 +557,17 @@ class DianaRenderer:
             params = self._child_expr(node, 1)
             suffix = f"({params})" if params else ""
             return [f"PRAGMA {self._child_expr(node, 0)}{suffix};"]
+        if name == "Q_C_BODY":
+            cursor_name = self._child_expr(node, 0)
+            parameters = self._child_expr(node, 1)
+            block = node.child(2)
+            if not block or block.name != "D_BLOCK":
+                return [self._unknown(node, "cursor declaration")]
+            lines = [f"CURSOR {cursor_name}{parameters} IS"]
+            lines.extend(self._statement_list(block.child(1)))
+            return lines
+        if name == "D_NULL_S":
+            return ["NULL;"]
         return [self._unknown(node, "declaration")]
 
     def _statement_list(self, node: DianaNode | None) -> list[str]:
@@ -449,6 +608,28 @@ class DianaRenderer:
         lines.append("END LOOP;")
         return lines
 
+    def _case(self, node: DianaNode) -> list[str]:
+        selector = self._child_expr(node, 0)
+        lines = ["CASE" + (f" {selector}" if selector else "")]
+        alternatives = node.child(1)
+        if not alternatives or alternatives.name != "DS_ALTER":
+            return [self._unknown(node, "CASE")]
+        for alternative in alternatives.list_nodes():
+            if alternative.name != "D_ALTERN":
+                lines.append(self._unknown(alternative, "CASE alternative"))
+                continue
+            choices = alternative.child(0)
+            if choices:
+                condition = ", ".join(
+                    self.expr(choice) for choice in choices.list_nodes()
+                )
+                lines.append(f"WHEN {condition} THEN")
+            else:
+                lines.append("ELSE")
+            lines.extend(self._indent(self._statement_list(alternative.child(1))))
+        lines.append("END CASE;")
+        return lines
+
     def _exception_handlers(self, node: DianaNode | None) -> list[str]:
         if node is None or node.name != "DS_ALTER" or not node.list_values():
             return []
@@ -468,19 +649,39 @@ class DianaRenderer:
             lines.extend(self._indent(self._statement_list(alternative.child(1))))
         return lines
 
-    def _select(self, node: DianaNode) -> list[str]:
-        query = node.child(0)
-        if not query or query.name != "Q_EXP":
-            return [self._unknown(node, "SELECT")]
+    def _query(self, query: DianaNode, into: str = "") -> str:
+        if query.name == "Q_BINARY":
+            operators = {
+                1: "UNION",
+                2: "INTERSECT",
+                3: "MINUS",
+                4: "UNION ALL",
+            }
+            operator = operators.get(query.attr(1))
+            left = query.child(0)
+            right = query.child(2)
+            if not operator or not left or not right:
+                return self._unknown(query, "compound query")
+            return f"{self._query(left, into)}\n{operator}\n{self._query(right)}"
+        if query.name != "Q_EXP":
+            return self._unknown(query, "query")
         projection_node = query.child(1)
         projection = self.expr(projection_node) if projection_node else "*"
         text = f"SELECT {projection}"
-        into = node.child(1)
-        if into and into.list_values():
-            text += f"\nINTO {self.expr(into)}"
+        if into:
+            text += f"\nINTO {into}"
         table_expression = query.child(2)
         if table_expression:
             text += self._table_expression(table_expression)
+        return text
+
+    def _select(self, node: DianaNode) -> list[str]:
+        query = node.child(0)
+        if not query:
+            return [self._unknown(node, "SELECT")]
+        into = node.child(1)
+        into_text = self.expr(into) if into and into.list_values() else ""
+        text = self._query(query, into_text)
         order = node.child(2)
         if order and order.list_values():
             text += f"\nORDER BY {self.expr(order)}"
@@ -520,6 +721,8 @@ class DianaRenderer:
             return ["NULL;"]
         if name == "D_IF":
             return self._if(node)
+        if name == "D_CASE":
+            return self._case(node)
         if name == "D_LOOP":
             return self._loop(node)
         if name == "D_EXIT":
@@ -532,8 +735,19 @@ class DianaRenderer:
         if name == "D_RAISE":
             exception = self._child_expr(node, 0)
             return ["RAISE" + (f" {exception}" if exception else "") + ";"]
+        if name == "D_PIPE":
+            return [f"PIPE ROW({self._child_expr(node, 0)});"]
         if name == "Q_CLOSE_":
             return [f"CLOSE {self._child_expr(node, 0)};"]
+        if name == "Q_OPEN_S":
+            cursor = self._child_expr(node, 0)
+            arguments = node.child(1)
+            rendered = (
+                self.expr(arguments)
+                if arguments and arguments.list_values()
+                else ""
+            )
+            return [f"OPEN {cursor}" + (f"({rendered})" if rendered else "") + ";"]
         if name == "Q_FETCH_":
             return [
                 f"FETCH {self._child_expr(node, 0)} "
@@ -570,6 +784,19 @@ class DianaRenderer:
             lines = ["DECLARE"]
             lines.extend(self._indent(self.block(node, package_level=False)))
             return lines
+        if name in {"DS_ITEM", "DS_DECL"}:
+            lines: list[str] = []
+            for child in node.list_nodes():
+                if child.name in {
+                    "D_ASSIGN", "D_P_CALL", "D_RETURN", "D_NULL_S", "D_IF",
+                    "D_LOOP", "D_CASE", "D_EXIT", "D_RAISE", "D_PIPE", "Q_CLOSE_", "Q_OPEN_S", "Q_FETCH_",
+                    "Q_DOPEN_STM", "Q_EXEC_IMMEDIATE", "Q_SELECT", "Q_SQL_ST",
+                    "Q_DSQL_ST", "D_BLOCK",
+                }:
+                    lines.extend(self.statement(child))
+                else:
+                    lines.extend(self.declaration(child))
+            return lines
         return [self._unknown(node, "statement")]
 
     def block(self, node: DianaNode, *, package_level: bool) -> list[str]:
@@ -600,6 +827,8 @@ class DianaRenderer:
         declaration = re.sub(
             r"\s+wrapped\s*$", "", self.unit.declaration, flags=re.IGNORECASE
         )
+        if not re.match(r"^\s*CREATE\s+OR\s+REPLACE\b", declaration, re.IGNORECASE):
+            declaration = "CREATE OR REPLACE " + declaration.lstrip()
         package_name_node = body.child(0)
         package_name = (
             package_name_node.lexeme() if package_name_node else "UNKNOWN_PACKAGE"
@@ -641,8 +870,18 @@ def unwrap_unit(
     return DianaRenderer(unit, strict=strict).render(rename=rename)
 
 
-def unwrap(text: str, *, strict: bool = True) -> str:
-    return "\n".join(unwrap_unit(unit, strict=strict).rstrip() for unit in parse_wrapped(text)) + "\n"
+def unwrap(
+    text: str, *, strict: bool = True, rename: str | None = None
+) -> str:
+    if re.search(r"(?m)^\s*a000000\s*$", text, re.IGNORECASE):
+        return "\n".join(
+            _render_base64_unit(unit, rename=rename).rstrip()
+            for unit in parse_base64_wrapped(text)
+        ) + "\n"
+    return "\n".join(
+        unwrap_unit(unit, strict=strict, rename=rename).rstrip()
+        for unit in parse_wrapped(text)
+    ) + "\n"
 
 
 class _LineCursor:
@@ -653,6 +892,15 @@ class _LineCursor:
     def take(self, context: str) -> str:
         while self.position < len(self.lines):
             value = self.lines[self.position].strip()
+            self.position += 1
+            if value:
+                return value
+        raise ParseError(f"unexpected EOF while reading {context}")
+
+    def take_raw(self, context: str) -> str:
+        """Take a non-empty physical line without losing lexeme whitespace."""
+        while self.position < len(self.lines):
+            value = self.lines[self.position].rstrip("\r")
             self.position += 1
             if value:
                 return value
@@ -684,11 +932,240 @@ def _decode_lexeme(fragment: str) -> str:
     return "".join(output)
 
 
-def _parse_unit(lines: Sequence[str], declaration_index: int) -> WrappedUnit:
+_HEX_TOKEN_RE = re.compile(r":?[0-9a-fA-F]+")
+
+
+def _decode_numeric_tokens(tokens: Sequence[str]) -> list[int] | None:
+    values: list[int] = []
+    repeat = 1
+    try:
+        for token in tokens:
+            if not _HEX_TOKEN_RE.fullmatch(token):
+                return None
+            if token.startswith(":"):
+                repeat = int(token[1:], 16)
+                if not 1 <= repeat <= 2_000_000:
+                    return None
+            else:
+                if len(values) + repeat > 2_000_000:
+                    return None
+                values.extend([int(token, 16)] * repeat)
+                repeat = 1
+    except ValueError:
+        return None
+    return values if repeat == 1 else None
+
+
+def _decode_numeric_rows(
+    rows: Sequence[str],
+    length: int,
+    part_number: int,
+    *,
+    max_value: int | None = None,
+) -> list[int] | None:
+    """Decode a DIANA array, repairing physical newlines inside hex tokens."""
+    physical = [row.rstrip("\r") for row in rows if row.strip()]
+    separated = [token for row in physical for token in row.split()]
+    values = _decode_numeric_tokens(separated)
+    if (
+        values is not None
+        and len(values) == length
+        and (max_value is None or all(value <= max_value for value in values))
+    ):
+        return values
+
+    candidates: list[tuple[tuple[float, int, int], int, bool]] = []
+    for index, (left, right) in enumerate(zip(physical, physical[1:])):
+        left_tokens = left.split()
+        right_tokens = right.split()
+        if not left_tokens or not right_tokens or right[:1].isspace():
+            continue
+        left_token = left_tokens[-1]
+        right_token = right_tokens[0]
+        joined = left_token + right_token
+        if not _HEX_TOKEN_RE.fullmatch(joined):
+            continue
+        joined_digits = joined.lstrip(":")
+        if len(joined_digits) > 1 and joined_digits.startswith("0"):
+            continue
+        if (
+            max_value is not None
+            and not joined.startswith(":")
+            and int(joined_digits, 16) > max_value
+        ):
+            continue
+        left_valid = bool(_HEX_TOKEN_RE.fullmatch(left_token))
+        right_valid = bool(_HEX_TOKEN_RE.fullmatch(right_token))
+        mandatory = not left_valid or not right_valid
+        if not mandatory and (
+            left_token.startswith(":") or right_token.startswith(":")
+        ):
+            continue
+        neighbors = [
+            len(token.lstrip(":"))
+            for token in (*left_tokens[-5:-1], *right_tokens[1:5])
+            if _HEX_TOKEN_RE.fullmatch(token)
+        ]
+        joined_width = len(joined_digits)
+        typical_width = statistics.median(neighbors) if neighbors else joined_width
+        nearby_rows = [
+            len(row)
+            for row in (
+                *physical[max(0, index - 3) : index],
+                *physical[index + 2 : index + 5],
+            )
+            if len(row) > min(len(left), len(right))
+        ]
+        typical_row_length = (
+            statistics.median(nearby_rows)
+            if nearby_rows
+            else len(left) + len(right)
+        )
+        score = (
+            abs((len(left) + len(right)) - typical_row_length),
+            abs(joined_width - typical_width),
+            min(len(left), len(right)),
+        )
+        candidates.append((score, index, mandatory))
+
+    mandatory_boundaries = {index for _, index, mandatory in candidates if mandatory}
+
+    def rebuild(joined_boundaries: set[int]) -> list[int] | None:
+        tokens: list[str] = []
+        for index, row in enumerate(physical):
+            row_tokens = row.split()
+            if index - 1 in joined_boundaries:
+                tokens[-1] += row_tokens[0]
+                tokens.extend(row_tokens[1:])
+            else:
+                tokens.extend(row_tokens)
+        return _decode_numeric_tokens(tokens)
+
+    repaired = rebuild(mandatory_boundaries)
+    if repaired is None:
+        return None
+    missing_joins = len(repaired) - length
+    if missing_joins < 0:
+        return None
+    optional = sorted(
+        (score, index)
+        for score, index, mandatory in candidates
+        if not mandatory and index not in mandatory_boundaries
+    )
+    if missing_joins > len(optional):
+        return None
+    selected = mandatory_boundaries | {
+        index for _, index in optional[:missing_joins]
+    }
+    repaired = rebuild(selected)
+    if (
+        repaired is not None
+        and len(repaired) == length
+        and (max_value is None or all(value <= max_value for value in repaired))
+    ):
+        return repaired
+    return None
+
+
+def _parse_parts(cursor: _LineCursor, end_index: int) -> tuple[list[int], ...]:
+    lines = cursor.lines
+    parts: list[list[int]] = []
+    node_length: int | None = None
+    for part_number in range(1, 7):
+        length = _hex(
+            cursor.take(f"part {part_number} length"),
+            f"part {part_number} length",
+        )
+        encoding = cursor.take(f"part {part_number} encoding")
+        if length > 2_000_000:
+            raise ParseError("DIANA part exceeds 2000000 values")
+        expected_encoding = "2" if part_number <= 3 else "4"
+        if encoding != expected_encoding:
+            raise ParseError(
+                f"part {part_number}: expected encoding {expected_encoding!r}, "
+                f"got {encoding!r}"
+            )
+        if node_length is None:
+            node_length = length
+        elif part_number <= 4 and length != node_length:
+            raise ParseError(
+                f"part {part_number}: expected {node_length} values, got {length}"
+            )
+
+        data_start = cursor.position
+        if part_number == 6:
+            found_last: tuple[list[int], int] | None = None
+            first_exact: tuple[list[int], int] | None = None
+            fast_tokens: list[str] = []
+            for data_end in range(data_start + 1, end_index + 1):
+                fast_tokens.extend(lines[data_end - 1].split())
+                fast_values = _decode_numeric_tokens(fast_tokens)
+                if fast_values is not None and len(fast_values) < length:
+                    continue
+                values = _decode_numeric_rows(
+                    lines[data_start:data_end],
+                    length,
+                    part_number,
+                    max_value=node_length,
+                )
+                if values is not None:
+                    if first_exact is None:
+                        first_exact = values, data_end
+                    trailer: list[str] = []
+                    lookahead = data_end
+                    while lookahead < end_index and len(trailer) < 3:
+                        value = lines[lookahead].strip()
+                        lookahead += 1
+                        if value:
+                            trailer.append(value)
+                    if trailer == ["1", "4", "0"]:
+                        found_last = values, data_end
+                        break
+            if found_last is None:
+                found_last = first_exact
+            if found_last is None:
+                raise ParseError(
+                    f"part {part_number}: cannot decode exactly {length} values"
+                )
+            values, cursor.position = found_last
+            parts.append(values)
+            continue
+
+        next_encoding = "2" if part_number < 3 else "4"
+        found: tuple[list[int], int] | None = None
+        for data_end in range(data_start + 1, end_index - 1):
+            next_length_text = lines[data_end].strip()
+            if not re.fullmatch(r"[0-9a-fA-F]+", next_length_text):
+                continue
+            if lines[data_end + 1].strip() != next_encoding:
+                continue
+            if part_number < 4 and int(next_length_text, 16) != node_length:
+                continue
+            values = _decode_numeric_rows(
+                lines[data_start:data_end],
+                length,
+                part_number,
+                max_value=len(NODE_NAMES) if part_number == 1 else None,
+            )
+            if values is not None:
+                found = values, data_end
+                break
+        if found is None:
+            raise ParseError(
+                f"part {part_number}: cannot decode exactly {length} values"
+            )
+        values, cursor.position = found
+        parts.append(values)
+    return tuple(parts)
+
+
+def _parse_unit(
+    lines: Sequence[str], declaration_index: int, end_index: int
+) -> WrappedUnit:
     try:
         version_index = next(
             index
-            for index in range(declaration_index + 1, len(lines))
+            for index in range(declaration_index + 1, end_index)
             if lines[index].strip() == "9200000"
         )
     except StopIteration as exc:
@@ -714,14 +1191,17 @@ def _parse_unit(lines: Sequence[str], declaration_index: int) -> WrappedUnit:
     lexicon: list[str] = []
     buffer = ""
     while len(lexicon) < lexicon_length:
-        line = cursor.take("lexicon")
-        if len(line) < 2 or line[0] not in "0123456789abcdefABCDEF":
+        line = cursor.take_raw("lexicon")
+        if not line or line[0] not in "0123456789abcdefABCDEF":
+            raise ParseError(f"line {cursor.position}: malformed lexicon line {line!r}")
+        while line[-1] not in ":+":
+            # USER_SOURCE/CLOB exports can split a wrapper line at an arbitrary
+            # byte, including inside an identifier or immediately before ':';
+            # such physical breaks carry no continuation marker.
+            line += cursor.take_raw("continued lexicon line")
+        if len(line) < 2:
             raise ParseError(f"line {cursor.position}: malformed lexicon line {line!r}")
         terminator = line[-1]
-        if terminator not in ":+":
-            raise ParseError(
-                f"line {cursor.position}: bad lexicon terminator in {line!r}"
-            )
         buffer += _decode_lexeme(line[1:-1])
         if terminator == ":":
             lexicon.append(buffer)
@@ -731,60 +1211,217 @@ def _parse_unit(lines: Sequence[str], declaration_index: int) -> WrappedUnit:
         if cursor.take("lexicon trailer") != "0":
             raise ParseError(f"line {cursor.position}: expected lexicon trailer 0")
 
-    parts: list[list[int]] = []
-    for part_number in range(1, 7):
-        length = _hex(
-            cursor.take(f"part {part_number} length"),
-            f"part {part_number} length",
-        )
-        cursor.take(f"part {part_number} encoding")
-        values: list[int] = []
-        repeat = 1
-        while len(values) < length:
-            line = cursor.take(f"part {part_number}")
-            for token in line.split():
-                if token.startswith(":"):
-                    repeat = _hex(token[1:], f"part {part_number} repeat")
-                    if repeat < 1:
-                        raise ParseError(
-                            f"part {part_number}: repeat must be positive"
-                        )
-                    continue
-                number = _hex(token, f"part {part_number} value")
-                values.extend([number] * repeat)
-                repeat = 1
-                if len(values) > length:
-                    raise ParseError(
-                        f"part {part_number}: decoded more than {length} values"
-                    )
-        if repeat != 1:
-            raise ParseError(f"part {part_number}: dangling repeat marker")
-        parts.append(values)
+    parts = _parse_parts(cursor, end_index)
 
     return WrappedUnit(
         declaration=lines[declaration_index].strip(),
         version=lines[version_index].strip(),
         lexicon=lexicon,
-        parts=tuple(parts),
+        parts=parts,
         start_line=declaration_index + 1,
         end_line=cursor.position,
     )
 
 
 _DECLARATION_RE = re.compile(
-    r"^\s*CREATE\s+OR\s+REPLACE\b.*\bwrapped\s*$", re.IGNORECASE
+    r"^\s*(?:CREATE\s+OR\s+REPLACE\s+)?"
+    r"(?:(?:NON)?EDITIONABLE\s+)?"
+    r"(?:PACKAGE(?:\s+BODY)?|TYPE(?:\s+BODY)?|FUNCTION|PROCEDURE)\b"
+    r".*\bwrapped\s*$",
+    re.IGNORECASE,
 )
+
+
+def _decode_source_bytes(data: bytes, context: str) -> str:
+    """Decode source exported in UTF-8 or a common Polish Oracle code page."""
+    for encoding in ("utf-8-sig", "cp1250", "latin-1"):
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError:
+            pass
+    raise ParseError(f"cannot decode {context}")  # pragma: no cover
+
+
+def _read_source(path: pathlib.Path) -> str:
+    data = path.read_bytes()
+    return _decode_source_bytes(_repair_chunked_export_bytes(data), str(path))
+
+
+def _repair_chunked_export_bytes(data: bytes, chunk_size: int = 4000) -> bytes:
+    """Remove line separators printed between fixed-size byte chunks."""
+    if len(data) <= chunk_size:
+        return data
+    pieces: list[bytes] = []
+    position = 0
+    separators = 0
+    while len(data) - position > chunk_size:
+        pieces.append(data[position : position + chunk_size])
+        position += chunk_size
+        if data.startswith(b"\r\n", position):
+            position += 2
+        elif data.startswith(b"\n", position):
+            position += 1
+        else:
+            return data
+        separators += 1
+    pieces.append(data[position:])
+    return b"".join(pieces) if separators else data
+
+
+def _repair_chunked_export(text: str) -> str:
+    """Remove newlines injected between fixed-size source export chunks.
+
+    Several real-world corpus files were assembled by printing consecutive
+    4000-byte CLOB chunks with a line-oriented client.  Its separator is
+    not part of the wrapped source and can therefore split a lexeme or a
+    hexadecimal DIANA token.  The signature is deterministic: after every
+    4000 source bytes there is one extra LF (or CRLF).  Only apply the
+    repair when that signature holds through the complete input.
+    """
+    for encoding in ("utf-8", "cp1250", "latin-1"):
+        try:
+            data = text.encode(encoding)
+        except UnicodeEncodeError:
+            continue
+        repaired = _repair_chunked_export_bytes(data)
+        if repaired != data:
+            return repaired.decode(encoding)
+    return text
+
+
+def _parse_base64_unit(
+    lines: Sequence[str], declaration_index: int, end_index: int
+) -> Base64WrappedUnit:
+    cursor = _LineCursor(lines, declaration_index + 1)
+    marker = cursor.take("10g marker")
+    if marker.lower() != "a000000":
+        raise ParseError(
+            f"line {cursor.position}: expected 'a000000', got {marker!r}"
+        )
+    db_version = cursor.take("10g database version")
+    if not re.fullmatch(r"[0-9a-fA-F]+", db_version):
+        raise ParseError(
+            f"line {cursor.position}: invalid database version {db_version!r}"
+        )
+    for _ in range(15):
+        if cursor.take("10g header") != "abcd":
+            raise ParseError(f"line {cursor.position}: expected 10g header 'abcd'")
+    object_type = _hex(cursor.take("10g object type"), "10g object type")
+    lengths = cursor.take("10g lengths").split()
+    if len(lengths) != 2:
+        raise ParseError(
+            f"line {cursor.position}: expected unwrapped and wrapped lengths"
+        )
+    unwrapped_length = _hex(lengths[0], "10g unwrapped length")
+    wrapped_length = _hex(lengths[1], "10g wrapped length")
+
+    payload_lines = [line.strip() for line in lines[cursor.position:end_index] if line.strip()]
+    if not payload_lines:
+        raise ParseError("10g wrapper has no Base64 payload")
+    if any(not re.fullmatch(r"[A-Za-z0-9+/]*={0,2}", line) for line in payload_lines):
+        raise ParseError("10g wrapper contains a malformed Base64 line")
+    encoded = "".join(payload_lines)
+    encoded_with_breaks_length = len(encoded) + len(payload_lines) - 1
+    if encoded_with_breaks_length != wrapped_length:
+        raise ParseError(
+            "10g wrapped length mismatch: "
+            f"declared {wrapped_length}, decoded header contains "
+            f"{encoded_with_breaks_length} characters"
+        )
+    try:
+        blob = base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ParseError(f"invalid 10g Base64 payload: {exc}") from exc
+    if len(blob) <= 20:
+        raise ParseError("10g Base64 payload is shorter than its 20-byte digest")
+    compressed = bytes(ORACLE_10G_CHARMAP[value] for value in blob[20:])
+    try:
+        unwrapped = zlib.decompress(compressed)
+    except zlib.error as exc:
+        raise ParseError(f"cannot decompress 10g payload: {exc}") from exc
+    if len(unwrapped) != unwrapped_length:
+        raise ParseError(
+            "10g unwrapped length mismatch: "
+            f"declared {unwrapped_length}, decoded {len(unwrapped)}"
+        )
+    if not unwrapped.endswith(b"\x00"):
+        raise ParseError("10g unwrapped source has no trailing NUL")
+    source = _decode_source_bytes(unwrapped[:-1], "10g unwrapped source")
+    return Base64WrappedUnit(
+        declaration=lines[declaration_index].strip(),
+        db_version=db_version,
+        object_type=object_type,
+        unwrapped_length=unwrapped_length,
+        wrapped_length=wrapped_length,
+        source=source,
+        start_line=declaration_index + 1,
+        end_line=end_index,
+    )
+
+
+def parse_base64_wrapped(text: str) -> list[Base64WrappedUnit]:
+    """Parse and decode all Oracle 10g+ Base64 wrapped units from *text*."""
+    lines = _repair_chunked_export(text).splitlines()
+    starts = [
+        index for index, line in enumerate(lines) if _DECLARATION_RE.match(line)
+    ]
+    if not starts:
+        raise ParseError("no wrapped PL/SQL declaration found")
+    units: list[Base64WrappedUnit] = []
+    for position, start in enumerate(starts):
+        end = starts[position + 1] if position + 1 < len(starts) else len(lines)
+        units.append(_parse_base64_unit(lines, start, end))
+    return units
+
+
+_TOP_LEVEL_NAME_RE = re.compile(
+    r"^(?P<prefix>\s*(?:CREATE\s+OR\s+REPLACE\s+)?"
+    r"(?:(?:NON)?EDITIONABLE\s+)?"
+    r"(?:PACKAGE(?:\s+BODY)?|TYPE(?:\s+BODY)?|FUNCTION|PROCEDURE)\s+)"
+    r"(?P<name>(?:\"[^\"]+\"|[A-Za-z][\w$#]*)(?:\s*\.\s*"
+    r"(?:\"[^\"]+\"|[A-Za-z][\w$#]*))?)",
+    re.IGNORECASE,
+)
+
+
+def _render_base64_unit(unit: Base64WrappedUnit, rename: str | None = None) -> str:
+    source = unit.source.lstrip()
+    match = _TOP_LEVEL_NAME_RE.match(source)
+    if not match:
+        raise UnwrapError("cannot identify top-level name in 10g unwrapped source")
+    old_name = re.split(r"\s*\.\s*", match.group("name"))[-1].strip('"')
+    if rename:
+        source = source[: match.start("name")] + rename + source[match.end("name") :]
+        source = re.sub(
+            rf"(?im)^(\s*END\s+)(?:\"{re.escape(old_name)}\"|{re.escape(old_name)})(\s*;\s*)$",
+            rf"\g<1>{rename}\g<2>",
+            source,
+            count=1,
+        )
+    if not re.match(r"^\s*CREATE\s+OR\s+REPLACE\b", source, re.IGNORECASE):
+        source = "CREATE OR REPLACE " + source
+    source = source.rstrip()
+    if not source.endswith("/"):
+        source += "\n/"
+    return source + "\n"
 
 
 def parse_wrapped(text: str) -> list[WrappedUnit]:
     """Parse all 9i wrapped units from *text*."""
-    lines = text.splitlines()
+    lines = _repair_chunked_export(text).splitlines()
     starts = [
         index for index, line in enumerate(lines) if _DECLARATION_RE.match(line)
     ]
     if not starts:
         raise ParseError("no CREATE OR REPLACE ... wrapped declaration found")
-    units = [_parse_unit(lines, index) for index in starts]
+    units = [
+        _parse_unit(
+            lines,
+            start,
+            starts[position + 1] if position + 1 < len(starts) else len(lines),
+        )
+        for position, start in enumerate(starts)
+    ]
     for unit in units:
         if unit.version != "9200000":
             raise ParseError(f"unsupported wrap version {unit.version!r}")
@@ -808,11 +1445,38 @@ def _inspect(unit: WrappedUnit) -> str:
     return "\n".join(lines)
 
 
+def _inspect_base64(unit: Base64WrappedUnit) -> str:
+    return "\n".join(
+        (
+            unit.declaration,
+            f"  input lines: {unit.start_line}-{unit.end_line}",
+            "  format: Oracle 10g+ Base64/substitution/zlib",
+            f"  database version tag: {unit.db_version}",
+            f"  object type: {unit.object_type:x}",
+            f"  wrapped length: {unit.wrapped_length}",
+            f"  unwrapped length: {unit.unwrapped_length}",
+        )
+    )
+
+
 def _build_cli() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Parse and unwrap Oracle 7/8/9i wrapped PL/SQL (9200000 format)."
+        prog="pun",
+        description=(
+            "PUN — PL/SQL Universal Unwrapper for Oracle 7/8/9i DIANA/IDL "
+            "and 10g+ wrap formats."
+        ),
+        epilog=(
+            "PUN works entirely offline. Use it only with PL/SQL that you own "
+            "or are authorized to inspect."
+        ),
     )
-    parser.add_argument("input", type=pathlib.Path, help="wrapped SQL/PLB file")
+    parser.add_argument("input", type=pathlib.Path, help="wrapped SQL or PLB file")
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
     parser.add_argument(
         "-o",
         "--output",
@@ -822,17 +1486,17 @@ def _build_cli() -> argparse.ArgumentParser:
     parser.add_argument(
         "--inspect",
         action="store_true",
-        help="show parsed DIANA section and node statistics",
+        help="show wrapper metadata and DIANA node statistics",
     )
     parser.add_argument(
         "--best-effort",
         action="store_true",
-        help="emit comments for unsupported nodes instead of failing",
+        help="emit diagnostics for unsupported DIANA nodes instead of failing",
     )
     parser.add_argument(
         "--rename",
         metavar="NAME",
-        help="replace the top-level unit name (useful for safe compile checks)",
+        help="replace the top-level unit name for safe compilation checks",
     )
     return parser
 
@@ -840,18 +1504,26 @@ def _build_cli() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_cli().parse_args(argv)
     try:
-        units = parse_wrapped(args.input.read_text(encoding="utf-8"))
+        source = _read_source(args.input)
+        is_base64 = bool(
+            re.search(r"(?m)^\s*a000000\s*$", source, re.IGNORECASE)
+        )
         if args.inspect:
-            print("\n\n".join(_inspect(unit) for unit in units))
+            if is_base64:
+                print(
+                    "\n\n".join(
+                        _inspect_base64(unit)
+                        for unit in parse_base64_wrapped(source)
+                    )
+                )
+            else:
+                print("\n\n".join(_inspect(unit) for unit in parse_wrapped(source)))
             return 0
-        output = "\n".join(
-            unwrap_unit(
-                unit,
-                strict=not args.best_effort,
-                rename=args.rename,
-            ).rstrip()
-            for unit in units
-        ) + "\n"
+        output = unwrap(
+            source,
+            strict=not args.best_effort,
+            rename=args.rename,
+        )
         if args.output:
             args.output.write_text(output, encoding="utf-8")
         else:

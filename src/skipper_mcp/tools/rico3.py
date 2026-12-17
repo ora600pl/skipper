@@ -15,6 +15,13 @@ _ACTIONS = (
     "decode_value",
     "recover_plsql_from_redo",
 )
+_NATIVE = {
+    "consolidate objects": "consolidate_objects_from_files",
+    "extract data from file": "extract_data_from_files",
+    "consolidate objects from memory": "consolidate_objects_from_memory",
+    "visualize buffers": "visualize_buffers",
+    "recover plsql from redo": "recover_plsql_from_redo",
+}
 
 
 def _binary_path():
@@ -36,7 +43,7 @@ def _integer(arguments, name, default, minimum, maximum):
 
 
 def _path(value, name, regular_file=False, directory=False):
-    if not isinstance(value, str) or not value.strip():
+    if not isinstance(value, str) or not value.strip() or "\x00" in value:
         raise ToolError("{0} must be a non-empty path".format(name))
     resolved = os.path.abspath(os.path.expanduser(value))
     if regular_file and not os.path.isfile(resolved):
@@ -74,10 +81,10 @@ def _relative_files(value, workdir):
             regular_file=True,
         )
         try:
-            common = os.path.commonpath((workdir, source))
+            common = os.path.commonpath((os.path.realpath(workdir), os.path.realpath(source)))
         except ValueError:
             common = ""
-        if common != workdir:
+        if common != os.path.realpath(workdir) or os.path.commonpath((workdir, source)) != workdir:
             raise ToolError("extract input must be inside workdir: {0}".format(source))
         relative.append(os.path.relpath(source, workdir))
     return relative
@@ -91,6 +98,66 @@ def _require_writes(arguments):
         raise ToolError(
             "this RICO3 action appends recovery artifacts; set allow_disk_writes=true"
         )
+
+
+def _unique_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ToolError("duplicate key in RICO3 parameter file")
+        result[key] = value
+    return result
+
+
+def _from_param_file(arguments):
+    """Translate a native JSON request into the normal typed validation path."""
+    if set(arguments) - {"param_file", "parallel", "timeout_seconds", "max_output_bytes", "allow_disk_writes"}:
+        raise ToolError("param_file cannot be combined with inline action parameters")
+    path = _path(arguments["param_file"], "param_file", regular_file=True)
+    try:
+        with open(path, "rb") as stream:
+            raw = stream.read(1048577)
+        if len(raw) > 1048576:
+            raise ToolError("param_file exceeds 1 MiB")
+        params = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique_pairs)
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ToolError("cannot read RICO3 parameter file: " + str(exc)) from exc
+    if not isinstance(params, dict) or set(params) - {"action", "workdir", "data_files", "redo"}:
+        raise ToolError("unsupported RICO3 parameter file fields")
+    native = params.get("action")
+    if not isinstance(native, str) or native not in _NATIVE:
+        raise ToolError("unknown RICO3 parameter file action")
+    action = _NATIVE[native]
+    request = dict(arguments, action=action)
+    del request["param_file"]
+    base = os.path.dirname(path)
+    files = params.get("data_files")
+    workdir = params.get("workdir")
+    if not isinstance(workdir, str) or not workdir.strip() or "\x00" in workdir:
+        raise ToolError("param_file requires a workdir")
+    request["workdir"] = os.path.join(base, workdir)
+    if not isinstance(files, list) or not 1 <= len(files) <= 1000 or not all(
+            isinstance(v, str) and v.strip() and "\x00" not in v for v in files):
+        raise ToolError("param_file requires a non-empty data_files string array")
+    if action == "recover_plsql_from_redo":
+        request["redo"] = params.get("redo")
+    elif params.get("redo") is not None:
+        raise ToolError("redo is only supported for PL/SQL redo recovery")
+    if action == "consolidate_objects_from_memory":
+        if len(files) != 2 or not all(s.isascii() and s.isdecimal() and len(s) <= 20 for s in files):
+            raise ToolError("invalid native memory parameters")
+        request.update(pid=int(files[0]), memory_size=int(files[1]))
+    elif action == "visualize_buffers":
+        if len(files) != 3 or not all(s.isascii() and s.isdecimal() and len(s) <= 10 for s in files[1:]):
+            raise ToolError("invalid native visualization parameters")
+        request.update(addresses_file=os.path.join(base, files[0]), object_id=int(files[1]), pid=int(files[2]))
+    elif action == "extract_data_from_files":
+        request["data_files"] = files
+    elif action == "recover_plsql_from_redo":
+        request["data_files"] = [os.path.join(request["workdir"], item) for item in files]
+    else:
+        request["data_files"] = [os.path.join(base, item) for item in files]
+    return request
 
 
 def _redo_options(value):
@@ -206,6 +273,8 @@ def _run_with_params(command, params, timeout_seconds, max_output_bytes):
 def execute(arguments):
     if not isinstance(arguments, dict):
         raise ToolError("arguments must be an object")
+    if "param_file" in arguments:
+        arguments = _from_param_file(arguments)
     action = arguments.get("action")
     if action not in _ACTIONS:
         raise ToolError("action must be one of: {0}".format(", ".join(_ACTIONS)))
@@ -257,12 +326,18 @@ def register(registry):
         "Run a validated RICO3 Oracle block-recovery action: consolidate supported "
         "objects from files or process memory, extract recovered rows, visualize "
         "buffer headers, decode one Oracle value, or recover PL/SQL before/after "
-        "source images from offline redo copies. Recovery writes artifacts in workdir "
+        "source images from offline redo copies. Use inline action parameters or a "
+        "native param_file. Recovery writes artifacts in workdir "
         "and requires allow_disk_writes=true. Redo images do not prove commit status "
         "or complete source; use one database/incarnation/thread per run.",
         {
             "type": "object",
             "properties": {
+                "param_file": {
+                    "type": "string", "minLength": 1,
+                    "description": "Native RICO3 JSON file (up to 1 MiB) instead of inline action fields. "
+                                   "Pass write consent separately in this MCP call.",
+                },
                 "action": {
                     "type": "string",
                     "enum": list(_ACTIONS),
@@ -342,7 +417,7 @@ def register(registry):
                     "default": 1048576,
                 },
             },
-            "required": ["action"],
+            "oneOf": [{"required": ["action"]}, {"required": ["param_file"]}],
             "additionalProperties": False,
         },
         execute,

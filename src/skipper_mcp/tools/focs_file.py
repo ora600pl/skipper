@@ -42,7 +42,7 @@ def search(arguments):
         raise ToolError("pattern_type must be 'string' or 'hex'")
 
     parallel = _integer(arguments, "parallel", 4, 1, 64)
-    buffer_size = _integer(arguments, "buffer", 256, 1, 65536)
+    buffer_size = _integer(arguments, "buffer", 256, 0, 65536)
     timeout_seconds = _integer(arguments, "timeout_seconds", 900, 1, 86400)
     max_output_bytes = _integer(
         arguments, "max_output_bytes", 1048576, 1024, 16 * 1024 * 1024
@@ -99,10 +99,10 @@ def register(registry):
                 },
                 "buffer": {
                     "type": "integer",
-                    "minimum": 1,
+                    "minimum": 0,
                     "maximum": 65536,
                     "default": 256,
-                    "description": "Number of bytes to include in each matching hex dump",
+                    "description": "Preview bytes per match. Use 0 to omit the matched contents.",
                 },
                 "timeout_seconds": {
                     "type": "integer",

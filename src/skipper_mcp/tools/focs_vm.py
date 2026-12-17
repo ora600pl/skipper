@@ -156,8 +156,8 @@ def search(arguments):
         raise ToolError("parallel, buffer, timeout_seconds and max_output_bytes must be integers")
     if parallel < 1 or parallel > 64:
         raise ToolError("parallel must be between 1 and 64")
-    if buffer_size < 1 or buffer_size > 65536:
-        raise ToolError("buffer must be between 1 and 65536")
+    if buffer_size < 0 or buffer_size > 65536:
+        raise ToolError("buffer must be between 0 and 65536")
     if timeout_seconds < 1 or timeout_seconds > 86400:
         raise ToolError("timeout_seconds must be between 1 and 86400")
     if max_output_bytes < 1024 or max_output_bytes > 1048576:
@@ -200,7 +200,8 @@ def register(registry):
                     "oneOf": [{"type": "integer", "minimum": 1}, {"type": "string"}],
                 },
                 "parallel": {"type": "integer", "minimum": 1, "maximum": 64, "default": 4},
-                "buffer": {"type": "integer", "minimum": 1, "maximum": 65536, "default": 256},
+                "buffer": {"type": "integer", "minimum": 0, "maximum": 65536, "default": 256,
+                           "description": "Preview bytes per match. Use 0 to omit the matched contents."},
                 "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 86400, "default": 900},
                 "max_output_bytes": {"type": "integer", "minimum": 1024, "maximum": 1048576, "default": 65536},
             },

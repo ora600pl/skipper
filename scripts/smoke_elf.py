@@ -33,7 +33,7 @@ def main():
     server = rpc("initialize", protocolVersion="2025-11-25", capabilities={},
                  clientInfo={"name": "elf-smoke", "version": "1"})["serverInfo"]
     names = {t["name"] for t in rpc("tools/list")["tools"]}
-    assert server["version"] == "0.4.0" and len(names) == 41
+    assert server["version"] == "0.5.0" and len(names) == 41
     assert {"elf_info", "elf_sections", "elf_symbols", "elf_hardening_report", "oracle_elf_compare",
             "oracle_errorstack_analyze"} <= names
     info = call("elf_info")

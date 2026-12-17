@@ -333,7 +333,10 @@ curl -sS http://127.0.0.1:6751/mcp \
 ## Using the tools
 
 The MCP `tools/list` response is the authoritative description of every argument.
-The most common workflows are summarized below.
+See the [verified upstream revisions and CLI coverage](tools/UPSTREAM.md).
+Both `focs_file` and `focs_vm` take a UTF-8 or hex `pattern` and a preview size
+in bytes. Set `buffer` to 0 for offsets without file or memory contents.
+The FOCS_VM adapter exposes SysV search only.
 
 ### Compare Oracle ELF builds and diagnose error stacks
 
@@ -521,8 +524,11 @@ backup nor coordinates raw writes with a running database.
 The generic `rico2` interface also accepts `SET MODE EDIT FORCE`,
 `SELECT TABLE n WHERE colN=c|n|t:value`, `PRINT index_entries`, and
 `PRINT *index_entry[n]`. `PRINT` and bare `EXAMINE /r` infer values heuristically;
-use explicit decoders where column types are known. Generic `VERIFY` retains its
-diagnostic behavior; the named workflows treat verification failure as an error.
+use explicit decoders where column types are known. Generic `VERIFY` is diagnostic by
+default. Set `strict_verify` to true to reparse the block and stop the batch
+on a failed check. The named workflows already use strict verification.
+`rico2_inspect_block` accepts individual directory slots such as `kdbr[0]` and
+`kd_off[0]` as well as their dereferenced forms.
 See [the vendored revision and local integration changes](tools/rico2/UPSTREAM.md).
 Restart the server and reconnect the MCP client after installing the changes.
 
@@ -610,6 +616,20 @@ The remaining actions are `visualize_buffers`, which takes `addresses_file`,
 ```json
 {"action": "decode_value", "value_hex": "c1 2b"}
 ```
+
+For the five native JSON actions you can also give `rico3` a parameter file.
+
+```json
+{"param_file": "/srv/recovery/params.json", "allow_disk_writes": true}
+```
+
+The server reads up to 1 MiB and checks `action`, `workdir`, `data_files` and
+the optional `redo` object before starting RICO3. Supply one of `param_file`
+and inline `action`. Only the MCP request can set write consent, parallelism,
+timeout and output limits. A relative work directory is resolved from the
+parameter file's directory. Extraction and redo inputs resolve from the work
+directory. Other relative file paths resolve from the parameter file's
+directory. Extraction inputs must remain inside the work directory.
 
 ### Find changes in redo and archived logs
 
@@ -701,10 +721,31 @@ source is semantically equivalent but cannot restore original formatting or
 comments. The 10g+ decoder similarly cannot restore information discarded by
 Oracle's wrapper.
 
-The operation is offline and read-only: it neither compiles nor executes the
-decoded PL/SQL. `max_input_bytes` and `max_output_bytes` bound resource usage;
-both inline input and file paths use UTF-8 by default, with an optional
-`encoding` override.
+Skipper 0.5.0 integrates PUN 0.2.0. Use only source you are authorized to
+inspect. The adapter runs offline and never compiles or executes PL/SQL.
+It supports declarations without a CREATE prefix and repairs separators
+inserted between 4000-byte export chunks. The default `encoding` of `auto`
+tries UTF-8, CP1250 and Latin-1. Set a specific codec to require it.
+
+- `inspect=true` returns metadata only, including the DIANA root, part lengths
+  and node histogram for 9i. Inspection excludes renaming and file output.
+- `rename` accepts a simple unquoted top-level identifier. References in the
+  body still need independent review.
+- `output` accepts a plain `.sql` filename with `allow_disk_writes=true`.
+  Each request gets a new private directory under `SKIPPER_EXPORT_DIR`
+  (default `/tmp/skipper-exports`). The result contains `output.path` and
+  the UTF-8 byte count. The caller manages retention of exported source.
+
+```json
+{"path": "/srv/source/demo.plb", "inspect": true}
+```
+
+```json
+{"path": "/srv/source/demo.plb", "rename": "DEMO_COPY", "output": "demo.sql", "allow_disk_writes": true}
+```
+
+The adapter enforces `max_input_bytes` and `max_output_bytes`. DIANA sections
+are limited to 2 million values each.
 
 ### Run a read-only Oracle query
 
@@ -1129,7 +1170,7 @@ cargo test --locked --manifest-path tools/rico3/Cargo.toml
 ```
 
 After building the release binaries, run `scripts/smoke_integrations.py` as the
-service user on the MCP server host. It exercises RICO2, RICO3 and FOCS through
+service user on the MCP server host. It exercises PUN, RICO2, RICO3 and FOCS through
 HTTP using disposable fixtures. See the
 [0.3.0 validation record](deploy/VALIDATION-20261022.md) for results and limits.
 

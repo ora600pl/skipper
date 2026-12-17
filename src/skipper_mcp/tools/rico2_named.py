@@ -45,7 +45,7 @@ def inspect_block(args):
         if not isinstance(name, str):
             raise ToolError("structure must be a string")
         name = name.lower().strip()
-        if name not in allowed and not re.fullmatch(r"\*(?:kdbr|kd_off|index_entry)\[\d+\]", name):
+        if name not in allowed and not re.fullmatch(r"(?:\*?(?:kdbr|kd_off)|\*index_entry)\[\d+\]", name):
             raise ToolError("unsupported RICO2 structure: " + name)
         commands.append("print " + name)
     if _boolean(args, "verify", True):
@@ -137,7 +137,7 @@ def register(registry):
 
     add("rico2_inspect_block", "Read-only block map and verification; inspect heap, cluster, B-tree headers, physical slots or logical index_entries.", {
         "structures": {"type": "array", "maxItems": 100, "items": {"type": "string"},
-                       "description": "Headers, *kdbr[n], *kd_off[n], index_entries or *index_entry[n]"},
+                       "description": "Headers, kdbr[n], *kdbr[n], kd_off[n], *kd_off[n], index_entries or *index_entry[n]"},
         "verify": {"type": "boolean", "default": True},
     }, [], inspect_block)
     add("rico2_read_row", "Read a heap/cluster row; infer column values or supply c/n/t decoders for text/NUMBER/DATE.", {

@@ -43,6 +43,7 @@ class Rico2ExtensionTests(unittest.TestCase):
 
     def test_read_tools_and_registry(self):
         self.assertIn('kdbh', inspect_block(dict(self.args, structures=['kdbh'])))
+        self.assertIn('sb2 kdbr[0]', inspect_block(dict(self.args, structures=['kdbr[0]'])))
         self.assertIn('Alice', read_row(dict(self.args, row_slot=0, column_types='cc')))
         self.assertIn('Found at *kdbr[0]', select_rows(dict(self.args, column=0, value='Alice')))
         registry = McpServer(None).registry
@@ -95,7 +96,7 @@ class Rico2ExtensionTests(unittest.TestCase):
                      'allow_disk_writes': True,
                      'commands': [f'set dba 1,{self.block_id}', 'set mode edit',
                                   f'set offset {offset}', 'modify -h feffff',
-                                  'sum apply', 'verify', 'save']}, strict_verify=True)
+                                  'sum apply', 'verify', 'save'], 'strict_verify': True})
         self.assertEqual(self.original, self.disk_block())
 
     def test_cluster_edit_and_table_filter(self):

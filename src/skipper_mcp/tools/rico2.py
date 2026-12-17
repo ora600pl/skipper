@@ -72,6 +72,10 @@ def _truncate(text, max_output_bytes):
 def execute(arguments, *, strict_verify=False):
     if not isinstance(arguments, dict):
         raise ToolError("arguments must be an object")
+    if "strict_verify" in arguments:
+        if type(arguments["strict_verify"]) is not bool:
+            raise ToolError("strict_verify must be a boolean")
+        strict_verify = strict_verify or arguments["strict_verify"]
     listfile = arguments.get("listfile")
     if not isinstance(listfile, str) or not listfile.strip():
         raise ToolError("listfile must be a non-empty path")
@@ -113,7 +117,8 @@ def execute(arguments, *, strict_verify=False):
                 rico.add_file(listfile)
                 for number, command in enumerate(commands, 1):
                     verb = _command_verb(command)
-                    print("rico2[{0}]> {1}".format(number, command))
+                    display = "GENPWD [redacted]" if verb == "genpwd" else command
+                    print("rico2[{0}]> {1}".format(number, display))
                     running = engine.execute_command(
                         rico, command, confirm_modify=True if verb in ("modify", "assign") else None,
                         strict_verify=strict_verify,
@@ -137,7 +142,8 @@ def register(registry):
         "Run one or more RICO2/BBED-compatible Oracle block editor commands in one "
         "isolated session. Supports INFO, SHOW, SET, DUMP, MAP, PRINT, EXAMINE, FIND, "
         "SELECT, MODIFY/ASSIGN, SUM/CHECKSUM, VERIFY, COPY, UNDO, REVERT/DUPA, SAVE, "
-        "HELP and EXIT/QUIT. Data-file writes require allow_disk_writes=true; in-memory "
+        "HELP and EXIT/QUIT. Short aliases include ?, D, P and X. "
+        "Data-file writes require allow_disk_writes=true; in-memory "
         "MODIFY/ASSIGN and SET *kdbr[row].colN require confirm_modifications=true. "
         "Supports heap/cluster column resizing, EDIT FORCE, SELECT TABLE, logical "
         "index_entries and automatic value inference.",
@@ -165,6 +171,10 @@ def register(registry):
                     "type": "boolean",
                     "default": False,
                     "description": "Explicitly confirm in-memory MODIFY, ASSIGN, or column SET commands",
+                },
+                "strict_verify": {
+                    "type": "boolean", "default": False,
+                    "description": "Reparse the selected block on VERIFY and stop the batch if verification fails.",
                 },
                 "allow_disk_writes": {
                     "type": "boolean",

@@ -2,8 +2,8 @@
 
 Oracle 7/8/9i units use a DIANA/IDL textual serialization. Oracle 10g and
 newer units use a Base64 payload followed by byte substitution and zlib
-compression. This adapter exposes both decoders through one bounded, read-only
-MCP tool.
+compression. This adapter keeps the bounded 10g+ decoder and uses PUN for
+DIANA, export repair and top-level renaming.
 """
 
 import base64
@@ -13,34 +13,17 @@ import json
 import os
 import re
 import stat
+import tempfile
+from pathlib import Path
 import zlib
 
 from skipper_mcp.registry import ToolError
 from skipper_mcp.tools import _unwrap9i
 
 
-_CHARMAP = bytes.fromhex(
-    """
-    3d 65 85 b3 18 db e2 87 f1 52 ab 63 4b b5 a0 5f
-    7d 68 7b 9b 24 c2 28 67 8a de a4 26 1e 03 eb 17
-    6f 34 3e 7a 3f d2 a9 6a 0f e9 35 56 1f b1 4d 10
-    78 d9 75 f6 bc 41 04 81 61 06 f9 ad d6 d5 29 7e
-    86 9e 79 e5 05 ba 84 cc 6e 27 8e b0 5d a8 f3 9f
-    d0 a2 71 b8 58 dd 2c 38 99 4c 48 07 55 e4 53 8c
-    46 b6 2d a5 af 32 22 40 dc 50 c3 a1 25 8b 9c 16
-    60 5c cf fd 0c 98 1c d4 37 6d 3c 3a 30 e8 6c 31
-    47 f5 33 da 43 c8 e3 5e 19 94 ec e6 a3 95 14 e0
-    9d 64 fa 59 15 c5 2f ca bb 0b df f2 97 bf 0a 76
-    b4 49 44 5a 1d f0 00 96 21 80 7f 1a 82 39 4f c1
-    a7 d7 0d d1 d8 ff 13 93 70 ee 5b ef be 09 b9 77
-    72 e7 b2 54 b7 2a c7 73 90 66 20 0e 51 ed f8 7c
-    8f 2e f4 12 c6 2b 83 cd ac cb 3b c4 4e c0 69 36
-    62 02 ae 88 fc aa 42 08 a6 45 57 d3 9a bd e1 23
-    8d 92 4a 11 89 74 6b 91 fb fe c9 01 ea 1b f7 ce
-    """
-)
+_CHARMAP = _unwrap9i.ORACLE_10G_CHARMAP
 _WRAPPED_DECLARATION_RE = re.compile(
-    r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?"
+    r"^\s*(?:CREATE\s+(?:OR\s+REPLACE\s+)?)?"
     r"(?:EDITIONABLE\s+|NONEDITIONABLE\s+)?"
     r"(?:PACKAGE(?:\s+BODY)?|TYPE(?:\s+BODY)?|"
     r"PROCEDURE|FUNCTION|TRIGGER)\b.*\bwrapped\s*$",
@@ -74,17 +57,17 @@ def _load_source(arguments, encoding, max_input_bytes):
         if not isinstance(source, str):
             raise ToolError("source must be a string")
         try:
-            size = len(source.encode(encoding))
-        except UnicodeError as exc:
+            size = len(source.encode(encoding or "utf-8"))
+        except (UnicodeError, LookupError) as exc:
             raise ToolError("source is not valid {0}: {1}".format(encoding, exc))
         if size > max_input_bytes:
             raise ToolError(
                 "source exceeds max_input_bytes ({0})".format(max_input_bytes)
             )
-        return source, {"kind": "inline", "size_bytes": size}
+        return _unwrap9i._repair_chunked_export(source.lstrip("\ufeff")), {"kind": "inline", "size_bytes": size}
 
     path = arguments["path"]
-    if not isinstance(path, str) or not path:
+    if not isinstance(path, str) or not path or "\x00" in path:
         raise ToolError("path must be a non-empty string")
     try:
         with open(path, "rb") as source_file:
@@ -101,8 +84,9 @@ def _load_source(arguments, encoding, max_input_bytes):
             )
         )
     try:
-        source = raw.decode(encoding)
-    except UnicodeError as exc:
+        raw = _unwrap9i._repair_chunked_export_bytes(raw)
+        source = raw.decode(encoding) if encoding else _unwrap9i._decode_source_bytes(raw, path)
+    except (UnicodeError, LookupError) as exc:
         raise ToolError("{0}: {1}".format(path, exc))
     return source, {"kind": "file", "path": path, "size_bytes": size}
 
@@ -155,7 +139,7 @@ def _modern_segments(source):
     ]
 
 
-def _decode_modern_unit(declaration, lines, start_line, encoding, limit):
+def _decode_modern_unit(declaration, lines, start_line, encoding, limit, rename):
     metadata_index = None
     metadata = None
     for index, line in enumerate(lines):
@@ -209,19 +193,26 @@ def _decode_modern_unit(declaration, lines, start_line, encoding, limit):
                 declared_length, len(raw)
             )
         )
-    if declared_text_length not in (len(payload), len(payload) + 1):
+    if declared_text_length not in (len(payload), len(payload) + 1, len(payload) + len(payload_lines) - 1):
         warnings.append(
             "declared encoded length {0} differs from payload length {1}".format(
                 declared_text_length, len(payload)
             )
         )
     try:
-        body = raw[:-1].decode(encoding)
-    except UnicodeError as exc:
+        body = raw[:-1].decode(encoding) if encoding else _unwrap9i._decode_source_bytes(raw[:-1], "payload")
+    except (UnicodeError, LookupError) as exc:
         raise ToolError(
             "unwrapped payload is not valid {0}: {1}".format(encoding, exc)
         )
-    if re.match(r"^\s*CREATE\b", body, re.IGNORECASE):
+    version = lines[1].strip() if metadata_index > 1 else None
+    object_tag = lines[metadata_index - 1].strip() if metadata_index else ""
+    object_type = int(object_tag, 16) if re.fullmatch("[a-fA-F0-9]{1,8}", object_tag) else None
+    if rename:
+        unit = _unwrap9i.Base64WrappedUnit(declaration, version, object_type, declared_length,
+                                          declared_text_length, body, start_line, start_line + len(lines))
+        unwrapped = _unwrap9i._render_base64_unit(unit, rename)
+    elif re.match(r"^\s*CREATE\b", body, re.IGNORECASE):
         unwrapped = body.lstrip()
     else:
         unwrapped = "CREATE OR REPLACE " + body.lstrip()
@@ -231,6 +222,10 @@ def _decode_modern_unit(declaration, lines, start_line, encoding, limit):
     return unwrapped + "\n", {
         "declaration": declaration,
         "input_start_line": start_line,
+        "input_end_line": start_line + len(lines),
+        "db_version": version,
+        "object_type": object_type,
+        "declared_wrapped_length": declared_text_length,
         "declared_unwrapped_bytes": declared_length,
         "decoded_unwrapped_bytes": len(raw),
         "encoded_characters": len(payload),
@@ -238,41 +233,84 @@ def _decode_modern_unit(declaration, lines, start_line, encoding, limit):
     }
 
 
-def _unwrap_modern(source, encoding, max_output_bytes):
+def _unwrap_modern(source, encoding, max_output_bytes, inspect, rename):
     outputs = []
     units = []
     for declaration, lines, start_line in _modern_segments(source):
         unwrapped, unit = _decode_modern_unit(
-            declaration, lines, start_line, encoding, max_output_bytes
+            declaration, lines, start_line, encoding, max_output_bytes, rename
         )
-        outputs.append(unwrapped.rstrip())
+        if not inspect:
+            outputs.append(unwrapped.rstrip())
+            max_output_bytes -= len(unwrapped.encode(encoding or "utf-8"))
+            if max_output_bytes < 0:
+                raise ToolError("unwrapped source exceeds max_output_bytes")
         units.append(unit)
     return "\n\n".join(outputs) + "\n", units
 
 
-def _unwrap_9i(source, best_effort):
-    try:
-        parsed = _unwrap9i.parse_wrapped(source)
-        outputs = [
-            _unwrap9i.unwrap_unit(unit, strict=not best_effort).rstrip()
-            for unit in parsed
-        ]
-    except (_unwrap9i.ParseError, _unwrap9i.UnwrapError) as exc:
-        raise ToolError("invalid or unsupported 9i wrapped PL/SQL: {0}".format(exc))
-    units = [
-        {
+def _unwrap_9i(source, best_effort, inspect, rename, limit):
+    outputs, units = [], []
+    for unit in _unwrap9i.parse_wrapped(source):
+        metadata = {
             "declaration": unit.declaration,
             "input_start_line": unit.start_line,
             "input_end_line": unit.end_line,
             "lexicon_entries": len(unit.lexicon),
             "diana_nodes": len(unit.parts[0]),
         }
-        for unit in parsed
-    ]
+        if inspect:
+            metadata.update(part_lengths=[len(part) for part in unit.parts],
+                            root={"name": unit.root.name, "index": unit.root.index},
+                            node_histogram=dict(unit.node_histogram()))
+        else:
+            options = {"rename": rename} if rename else {}
+            rendered = _unwrap9i.unwrap_unit(unit, strict=not best_effort, **options)
+            limit -= len(rendered.encode("utf-8"))
+            if limit < 0:
+                raise ToolError("unwrapped source exceeds max_output_bytes")
+            outputs.append(rendered.rstrip())
+        units.append(metadata)
     return "\n\n".join(outputs) + "\n", units
 
 
+def _export(report, output, limit):
+    root = Path(os.environ.get("SKIPPER_EXPORT_DIR", "/tmp/skipper-exports"))
+    try:
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="pun-", dir=root, delete=False) as directory:
+            destination = Path(directory) / output
+            try:
+                data = report.pop("unwrapped_source").encode("utf-8")
+                report["output"] = {"path": str(destination), "size_bytes": len(data), "encoding": "utf-8"}
+                result = _json(report, limit)
+                with destination.open("xb") as stream:
+                    stream.write(data)
+                return result
+            except Exception:
+                destination.unlink(missing_ok=True)
+                destination.parent.rmdir()
+                raise
+    except OSError as exc:
+        raise ToolError("PL/SQL export failed: " + str(exc)) from exc
+
+
+def _json(report, limit):
+    encoded = json.dumps(report, ensure_ascii=False, indent=2)
+    if len(encoded.encode("utf-8")) > limit:
+        raise ToolError(f"JSON result exceeds max_output_bytes ({limit})")
+    return encoded
+
+
 def unwrap_plsql(arguments):
+    try:
+        return _unwrap(arguments)
+    except (_unwrap9i.ParseError, _unwrap9i.UnwrapError, RecursionError, IndexError,
+            UnicodeError, OverflowError) as exc:
+        raise ToolError("invalid or unsupported wrapped PL/SQL: " + str(exc)) from exc
+
+
+def _unwrap(arguments):
     if not isinstance(arguments, dict):
         raise ToolError("arguments must be an object")
     requested_format = arguments.get("format", "auto")
@@ -281,12 +319,32 @@ def unwrap_plsql(arguments):
     best_effort = arguments.get("best_effort", False)
     if not isinstance(best_effort, bool):
         raise ToolError("best_effort must be a boolean")
-    encoding = arguments.get("encoding", "utf-8")
+    inspect = arguments.get("inspect", False)
+    allow = arguments.get("allow_disk_writes", False)
+    if type(inspect) is not bool or type(allow) is not bool:
+        raise ToolError("inspect and allow_disk_writes must be booleans")
+    rename = arguments.get("rename")
+    if "rename" in arguments and (not isinstance(rename, str) or
+                                  not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_$#]{0,127}", rename)):
+        raise ToolError("rename must be a simple unquoted Oracle identifier")
+    output = arguments.get("output")
+    if "output" in arguments and (not isinstance(output, str) or
+                                  not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,119}\.sql", output)):
+        raise ToolError("output must be a simple .sql filename")
+    if inspect and (rename or output):
+        raise ToolError("inspect cannot be combined with rename or output")
+    if output and not allow:
+        raise ToolError("output requires allow_disk_writes=true")
+    encoding = arguments.get("encoding", "auto")
     if not isinstance(encoding, str) or not encoding:
         raise ToolError("encoding must be a non-empty string")
     try:
-        codecs.lookup(encoding)
-    except LookupError:
+        if encoding == "auto":
+            encoding = None
+        else:
+            codecs.lookup(encoding)
+            b"".decode(encoding)
+    except (LookupError, ValueError):
         raise ToolError("unknown text encoding: {0}".format(encoding))
     max_input_bytes = _integer(
         arguments, "max_input_bytes", 8 * 1024 * 1024, 1024, 64 * 1024 * 1024
@@ -307,7 +365,7 @@ def unwrap_plsql(arguments):
         )
 
     if selected_format == "9i":
-        unwrapped, units = _unwrap_9i(source, best_effort)
+        unwrapped, units = _unwrap_9i(source, best_effort, inspect, rename, max_output_bytes)
         implementation = "oracle_9i_diana"
         limitations = [
             "The source is reconstructed from DIANA/IDL and is semantically equivalent, not text-identical.",
@@ -316,35 +374,30 @@ def unwrap_plsql(arguments):
         ]
     else:
         unwrapped, units = _unwrap_modern(
-            source, encoding, max_output_bytes
+            source, encoding, max_output_bytes, inspect, rename
         )
         implementation = "oracle_10g_plus_base64"
         limitations = [
             "Original formatting and comments removed by Oracle wrap cannot be recovered.",
             "The tool performs offline decoding only and does not compile or execute the result.",
         ]
-    if len(unwrapped.encode(encoding)) > max_output_bytes:
+    if not inspect and len(unwrapped.encode("utf-8")) > max_output_bytes:
         raise ToolError(
             "unwrapped source exceeds max_output_bytes ({0})".format(
                 max_output_bytes
             )
         )
     report = {
+        "pun_version": _unwrap9i.__version__,
         "format": implementation,
         "input": input_description,
         "unit_count": len(units),
         "units": units,
-        "unwrapped_source": unwrapped,
         "limitations": limitations,
     }
-    encoded = json.dumps(report, ensure_ascii=False, indent=2)
-    if len(encoded.encode("utf-8")) > max_output_bytes:
-        raise ToolError(
-            "JSON result exceeds max_output_bytes ({0}); increase the limit".format(
-                max_output_bytes
-            )
-        )
-    return encoded
+    if not inspect:
+        report["unwrapped_source"] = unwrapped
+    return _export(report, output, max_output_bytes) if output else _json(report, max_output_bytes)
 
 
 def register(registry):
@@ -353,7 +406,8 @@ def register(registry):
         "Unwrap Oracle PL/SQL offline from either the Oracle 7/8/9i 9200000 "
         "DIANA/IDL format or the Oracle 10g+ Base64/substitution/zlib format. "
         "Accepts inline source or a file path, auto-detects the format, and "
-        "returns reconstructed source without executing or compiling it.",
+        "uses PUN 0.2.0 for offline inspection, renaming or reconstruction. "
+        "Optional managed export requires allow_disk_writes=true. No SQL runs.",
         {
             "type": "object",
             "properties": {
@@ -374,9 +428,16 @@ def register(registry):
                 },
                 "encoding": {
                     "type": "string",
-                    "default": "utf-8",
-                    "description": "Input file and decoded PL/SQL text encoding",
+                    "default": "auto",
+                    "description": "Input and decoded source encoding. Auto tries UTF-8, CP1250 and Latin-1.",
                 },
+                "inspect": {"type": "boolean", "default": False,
+                            "description": "Only wrapper metadata and DIANA statistics. No source output."},
+                "rename": {"type": "string", "pattern": "^[a-zA-Z][a-zA-Z0-9_$#]{0,127}$",
+                           "description": "Replacement top-level name for reconstruction."},
+                "output": {"type": "string", "pattern": "^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,119}\\.sql$",
+                           "description": "Export UTF-8 to a new managed directory and return the path."},
+                "allow_disk_writes": {"type": "boolean", "default": False},
                 "best_effort": {
                     "type": "boolean",
                     "default": False,

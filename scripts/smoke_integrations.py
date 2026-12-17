@@ -44,11 +44,21 @@ def main():
 
     info = rpc("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
                              "clientInfo": {"name": "integration-smoke", "version": "1"}})
-    assert info["serverInfo"]["version"] == "0.4.0", info
+    assert info["serverInfo"]["version"] == "0.5.0", info
     descriptions = {t["name"]: t for t in rpc("tools/list", {})["tools"]}
     assert len(descriptions) == 41, descriptions.keys()
     assert "recover_plsql_from_redo" in descriptions["rico3"]["inputSchema"]["properties"]["action"]["enum"]
-    checked("MCP 0.4.0 advertises 41 tools and PL/SQL redo recovery")
+    checked("MCP 0.5.0 advertises 41 tools and PL/SQL redo recovery")
+
+    sys.path.insert(0, str(ROOT / "tests"))
+    sys.path.insert(0, str(ROOT / "src"))
+    from test_pun import make_10g_wrapper
+    wrapped = make_10g_wrapper("procedure hello as\nbegin null;\nend hello;")
+    meta = json.loads(call("oracle_plsql_unwrap", source=wrapped, inspect=True))
+    assert meta["pun_version"] == "0.2.0" and "unwrapped_source" not in meta
+    renamed = json.loads(call("oracle_plsql_unwrap", source=wrapped, rename="DEMO_COPY"))
+    assert "end DEMO_COPY;" in renamed["unwrapped_source"]
+    checked("PUN 0.2.0 metadata and top-level rename")
 
     sys.path.insert(0, str(ROOT / "tools/rico2"))
     from test_heap_resize import load_image, column_values
@@ -66,7 +76,9 @@ def main():
             with data.open("rb") as stream:
                 stream.seek(45699 * 8192)
                 return stream.read(8192)
-        assert "Verification passed" in call("rico2_inspect_block", **location, structures=["kdbh", "kdbr"])
+        assert "Verification passed" in call("rico2_inspect_block", **location, structures=["kdbh", "kdbr[0]"])
+        assert "Verification passed" in call("rico2", listfile=str(listing), strict_verify=True,
+                                             commands=["set dba 12,45699", "verify"])
         assert "col" in call("rico2_read_row", **location, row_slot=0)
         before = column_values(load_image(original))
         new_value = "Skipper " + "x" * 251
@@ -96,6 +108,13 @@ def main():
         snapshot = (output / "report.json").read_bytes()
         assert rpc("tools/call", {"name": "rico3", "arguments": options})["isError"]
         assert (output / "report.json").read_bytes() == snapshot
+        native = root / "params.json"
+        native.write_text(json.dumps({"action": "recover plsql from redo", "workdir": ".",
+                                      "data_files": options["data_files"],
+                                      "redo": dict(options["redo"], output_dir="native")}))
+        assert rpc("tools/call", {"name": "rico3", "arguments": {"param_file": str(native)}})["isError"]
+        call("rico3", param_file=str(native), allow_disk_writes=True)
+        assert (root / "native" / before["source_file"]).read_bytes() == (fixture / "original.source").read_bytes()
         assert "42" in call("rico3", action="decode_value", value_hex="c1 2b")
         checked("RICO3 recovers 1071 source bytes exactly and preserves existing output; value decoder works")
 
@@ -111,6 +130,8 @@ def main():
             result = call("focs_file", file=str(scan_file), pattern="0xFF", parallel=parallel)
             assert sorted(map(int, re.findall(r"Offset: (\d+)", result))) == offsets, result
         scan_file.write_bytes(b"ABC")
+        offsets_only = call("focs_file", file=str(scan_file), pattern="A", buffer=0)
+        assert "Offset: 0" in offsets_only and "ABC" not in offsets_only
         assert re.findall(r"Offset: (\d+)", call("focs_file", file=str(scan_file), pattern="C", parallel=64)) == ["2"]
         assert not re.findall(r"Offset: (\d+)", call("focs_file", file=str(scan_file), pattern="00", pattern_type="hex"))
         checked("FOCS_FILE: chunk/worker boundary matches once, tiny file, EOF and no zero-padding hits")
