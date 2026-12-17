@@ -4,7 +4,7 @@ Skipper is a lightweight Model Context Protocol (MCP) server for Oracle Database
 diagnostics. It can query Oracle fixed views, run read-only SQL, search files or
 an Oracle SGA for byte patterns, recover supported Oracle blocks with RICO3,
 infer the layout of X$ structures, execute explicit SYSDBA actions, use ORADEBUG,
-and trace Oracle C functions with GDB.
+trace Oracle C functions with GDB, and compare ELF builds and incident stacks offline.
 
 The MCP server is written entirely with the Python standard library. File and
 memory scanning and RICO3 recovery are performed by bundled utilities built from
@@ -31,6 +31,7 @@ Database running as user `oracle` and group `oinstall`. It uses:
 | Linux `/proc` access | Process and SGA discovery | Required by the memory-related tools. |
 | `sudo` | Privileged memory scans and debugging | Required only when the service user cannot access the target process directly. |
 | GDB | `oracle_debug_*` tools | Optional unless C-function tracing is needed. |
+| GNU `grep` and `addr2line` | ELF diagnostics | Regex filtering uses `/usr/bin/grep`. Optional source lines use `/usr/bin/addr2line` from binutils. |
 | GNU `strings` and `grep` | Long fixed-view fallback | `strings` is supplied by `binutils`; this fallback runs only for truncated view definitions. |
 | Git and curl | Installation | Used to clone the repository and install Rust. |
 
@@ -333,6 +334,96 @@ curl -sS http://127.0.0.1:6751/mcp \
 
 The MCP `tools/list` response is the authoritative description of every argument.
 The most common workflows are summarized below.
+
+### Compare Oracle ELF builds and diagnose error stacks
+
+Skipper 0.4.0 adds six read-only tools. Each returns JSON in MCP text content.
+The optional `file` is an absolute **server-side** path. It defaults to
+`ORACLE_BIN`, then `$ORACLE_HOME/bin/oracle`. The tools inspect files offline
+without executing the target, attaching to a process or connecting to Oracle.
+
+| Tool | Example arguments | Result |
+| --- | --- | --- |
+| `elf_info` | `{}` | SHA-256, GNU Build ID, architecture, ABI, interpreter, compiler comments, dependencies, debug sections and symbol counts |
+| `elf_sections` | `{"limit":20}` | Section type, flags, alignment, declared size, file bytes and allocated bytes. NOBITS occupies zero file bytes. |
+| `elf_symbols` | `{"prefix":"kks","type":"FUNC","min_size":64}` | Named symbols in name order with type, binding, section and declared byte size |
+| `elf_hardening_report` | `{"approved_paths":["$ORIGIN/lib"]}` | Static protection declarations, imported-name evidence and optional baseline checks |
+| `oracle_elf_compare` | `{"other_file":"/opt/other-home/bin/oracle","prefix":"kks"}` | Differences in metadata, protection declarations, dependencies, sections and defined function names or sizes |
+| `oracle_errorstack_analyze` | `{"trace_file":"/var/tmp/incident.trc"}` | ORA-00600/07445 stack frames and per-build symbol matches, grouped across inputs |
+
+For sections, symbols and the comparison's `function_changes`, pass the returned
+`next_offset` as `offset` until it is null. Offsets count rows from zero. The
+default page is 50 rows, maximum 200. Symbol filters combine by AND. Use `name`
+for an exact match, `prefix`, a POSIX extended `regex` (C locale, 128 characters,
+five seconds), `type`, `min_size` or `max_size`. The index prefers SYMTAB and
+falls back to DYNSYM. A stripped binary may expose only dynamic names.
+
+The SHA-256 covers the entire file. Build IDs and comments are optional. The
+server retains two SHA-256-keyed indexes in memory. It hashes each open file
+before reuse and checks for replacement or modification. Input limits include 2 GiB
+per ELF, 1 million symbol entries, 64 MiB per metadata read and 192 MiB of
+metadata reads per index. Only two requests can run these tools concurrently.
+
+#### Interpret the reports
+
+- `elf_hardening_report` covers PIE, GNU_STACK execution, RELRO, immediate
+  binding, the count of writable/executable LOAD segments, GNU properties,
+  RPATH and RUNPATH. Stack protector and fortification imports are evidence
+  only. `UNKNOWN` means insufficient information. Runtime enforcement and
+  function coverage require separate evidence. Supply a trusted
+  `expected_sha256` for integrity comparison. `approved_paths` compares each
+  declared search directory literally, without expanding loader variables.
+- `oracle_elf_compare` uses `file` as the baseline and `other_file` as the
+  second build. `prefix` filters function statistics and changes, leaving
+  the file-level comparison intact. Per-name size lists preserve duplicate
+  definitions. Declared sizes can overlap. Equal sizes do not prove equal
+  code. Check architecture and symbol-table coverage before interpreting
+  missing names. The report lists up to 100 section changes with a total.
+- Optional `before_patches` and `after_patches` each accept a snapshot like
+  the example below. Bind each to its independently recorded file digest.
+  Use patch IDs from OPatch inventory or DBMS_QOPATCH and the latest
+  DBA_REGISTRY_SQLPATCH action per patch for **one** database/container.
+  Skipper joins the supplied records by patch ID. An absent SQL action
+  alone does not establish that datapatch failed. The digest check catches
+  swapped snapshots but cannot authenticate their contents.
+
+```json
+{
+  "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "inventory_patch_ids": [101, 102],
+  "sqlpatch": [{"patch_id": 101, "action": "APPLY", "status": "SUCCESS"}]
+}
+```
+
+#### Compare trace samples across builds
+
+Use one `text` (up to 131072 characters), one `trace_file`, or up to eight
+entries in `traces`. Each entry can select the ELF from its own Oracle home.
+For example, these synthetic samples share an ordered stack signature.
+
+```json
+{
+  "traces": [
+    {"text": "ORA-00600\n----- Short Stack Dump -----\nkksLoadChild()+1"},
+    {"file": "/opt/other-home/bin/oracle", "text": "ORA-00600\n----- Call Stack Trace -----\nkksLoadChild()+2"}
+  ]
+}
+```
+
+Each input examines the first recognized call stack or short stack, up to 128
+frames. The ORA-07445 exception function is a fallback. File windows start at
+`trace_offset` in bytes and cover up to 2 MiB. `next_trace_offset` indicates
+more input. Choose a window containing the stack header for a complete match.
+Grouping uses error codes, frame source and ordered names, ignoring offsets
+and build IDs. Shared signatures do not establish the same root cause.
+Resolution uses the selected ELF only. Ambiguous and missing symbols stay
+explicit. Source lines require matching embedded DWARF line data and a
+successful local addr2line lookup. Raw trace and SQL text are omitted.
+
+On the Linux service host, verify the six tools over HTTP with
+`python3.12 scripts/smoke_elf.py --other-file /opt/other-home/bin/oracle`.
+Omit `--other-file` for a self-comparison. The smoke check expects an Oracle
+binary with a GNU Build ID and a visible `kksLoadChild` function.
 
 ### Inspect and edit Oracle blocks with RICO2
 
@@ -997,7 +1088,7 @@ Command-line options take precedence over environment defaults.
 | `SKIPPER_FOCS_USE_SUDO` | false | Run `focs_vm` through `sudo -n`. |
 | `SKIPPER_RICO3_USE_SUDO` | false | Run RICO3 process-memory actions through `sudo -n`. |
 | `SQLPLUS_BIN` | auto-detected | Override the SQL*Plus executable. |
-| `ORACLE_BIN` | `$ORACLE_HOME/bin/oracle` | Override the Oracle executable used by GDB and the strings fallback. |
+| `ORACLE_BIN` | `$ORACLE_HOME/bin/oracle` | Override the Oracle executable used by ELF diagnostics, GDB and the strings fallback. |
 | `GDB_BIN` | `gdb` | Override the GDB executable. |
 | `SKIPPER_GDB_USE_SUDO` | false | Run GDB through `sudo -n`. |
 

@@ -44,11 +44,11 @@ def main():
 
     info = rpc("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
                              "clientInfo": {"name": "integration-smoke", "version": "1"}})
-    assert info["serverInfo"]["version"] == "0.3.0", info
+    assert info["serverInfo"]["version"] == "0.4.0", info
     descriptions = {t["name"]: t for t in rpc("tools/list", {})["tools"]}
-    assert len(descriptions) == 35, descriptions.keys()
+    assert len(descriptions) == 41, descriptions.keys()
     assert "recover_plsql_from_redo" in descriptions["rico3"]["inputSchema"]["properties"]["action"]["enum"]
-    checked("MCP 0.3.0 advertises 35 tools and PL/SQL redo recovery")
+    checked("MCP 0.4.0 advertises 41 tools and PL/SQL redo recovery")
 
     sys.path.insert(0, str(ROOT / "tools/rico2"))
     from test_heap_resize import load_image, column_values
