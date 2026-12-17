@@ -43,6 +43,26 @@ struct Args {
     #[clap(default_value_t = 0, short, long)]
     watch: u64,
 
+    ///Length of a bounded Oracle SysV SGA watch (enables byte-difference mode)
+    #[clap(long)]
+    watch_length: Option<usize>,
+
+    ///Maximum observation time for bounded watch
+    #[clap(long)]
+    watch_seconds: Option<u64>,
+
+    ///Sampling interval for bounded watch
+    #[clap(long, default_value_t = 500)]
+    watch_interval_ms: u64,
+
+    ///Maximum number of change events returned by bounded watch
+    #[clap(long, default_value_t = 32)]
+    watch_max_events: usize,
+
+    ///Maximum changed bytes with before/after values per event
+    #[clap(long, default_value_t = 64)]
+    watch_max_change_bytes: usize,
+
     ///Memory offset to write payload to
     #[clap(long)]
     write_offset: Option<u64>,
@@ -95,6 +115,103 @@ fn watch_memory_offset(pid: u64, offset: u64) {
         buf.clear();
         thread::sleep(sleep_time);
     }
+}
+
+fn validate_oracle_sga_range(pid: u64, address: u64, length: usize) -> Result<(), Box<dyn Error>> {
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe"))?;
+    if exe.file_name().and_then(|name| name.to_str()) != Some("oracle") {
+        return Err("watch target must run the Oracle server executable".into());
+    }
+    let end = address
+        .checked_add(length as u64)
+        .ok_or("watch address overflow")?;
+    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps"))?;
+    for line in maps.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 6
+            || !fields[1].starts_with("rw-s")
+            || !fields.iter().any(|field| field.starts_with("/SYSV"))
+        {
+            continue;
+        }
+        if let Some((start_text, end_text)) = fields[0].split_once('-') {
+            let start = u64::from_str_radix(start_text, 16)?;
+            let map_end = u64::from_str_radix(end_text, 16)?;
+            if address >= start && end <= map_end {
+                return Ok(());
+            }
+        }
+    }
+    Err("watch range must fit inside one writable Oracle SysV SGA mapping".into())
+}
+
+fn read_watch_sample(file: &mut File, address: u64, length: usize) -> io::Result<Vec<u8>> {
+    let mut sample = vec![0; length];
+    file.seek(SeekFrom::Start(address))?;
+    file.read_exact(&mut sample)?;
+    Ok(sample)
+}
+
+fn watch_memory_range(args: &Args, length: usize, seconds: u64) -> Result<(), Box<dyn Error>> {
+    if args.watch == 0
+        || !(1..=65536).contains(&length)
+        || !(1..=300).contains(&seconds)
+        || !(50..=5000).contains(&args.watch_interval_ms)
+        || !(1..=32).contains(&args.watch_max_events)
+        || !(1..=256).contains(&args.watch_max_change_bytes)
+    {
+        return Err("bounded watch requires nonzero address, length 1..65536, seconds 1..300, interval 50..5000 ms, max events 1..32 and max change bytes 1..256".into());
+    }
+    validate_oracle_sga_range(args.pid, args.watch, length)?;
+    let mut file = File::open(format!("/proc/{}/mem", args.pid))?;
+    let mut before = read_watch_sample(&mut file, args.watch, length)?;
+    let start = time::Instant::now();
+    let deadline = start + time::Duration::from_secs(seconds);
+    let mut samples = 1u64;
+    let mut events = 0usize;
+    let mut limit_reached = false;
+    while time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(time::Instant::now());
+        thread::sleep(time::Duration::from_millis(args.watch_interval_ms).min(remaining));
+        let after = read_watch_sample(&mut file, args.watch, length)?;
+        samples += 1;
+        let changed = before
+            .iter()
+            .zip(&after)
+            .filter(|(old, new)| old != new)
+            .count();
+        if changed > 0 {
+            let mut shown = 0usize;
+            print!(
+                "{{\"type\":\"change\",\"elapsed_ms\":{},\"changed_bytes\":{},\"changes\":[",
+                start.elapsed().as_millis(),
+                changed
+            );
+            for (offset, (old, new)) in before.iter().zip(&after).enumerate() {
+                if old != new && shown < args.watch_max_change_bytes {
+                    if shown > 0 {
+                        print!(",");
+                    }
+                    print!(
+                        "{{\"offset\":{},\"before\":\"{:02x}\",\"after\":\"{:02x}\"}}",
+                        offset, old, new
+                    );
+                    shown += 1;
+                }
+            }
+            println!("],\"omitted_bytes\":{}}}", changed - shown);
+            io::stdout().flush()?;
+            events += 1;
+            if events >= args.watch_max_events {
+                limit_reached = true;
+                break;
+            }
+        }
+        before = after;
+    }
+    println!("{{\"type\":\"summary\",\"elapsed_ms\":{},\"samples\":{},\"events\":{},\"event_limit_reached\":{}}}",
+        start.elapsed().as_millis(), samples, events, limit_reached);
+    Ok(())
 }
 
 fn parse_hex_payload(hex_payload: &str) -> Result<Vec<u8>, String> {
@@ -174,6 +291,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         let payload = write_payload_from_args(&args)?;
         write_memory_offset(pid, write_offset, &payload, args.write_preview)?;
         return Ok(());
+    }
+    if let Some(length) = args.watch_length {
+        return watch_memory_range(
+            &args,
+            length,
+            args.watch_seconds
+                .ok_or("--watch-seconds is required with --watch-length")?,
+        );
+    }
+    if args.watch_seconds.is_some() {
+        return Err("--watch-seconds requires --watch-length".into());
     }
     if args.watch == 0 {
         let mem_size = args.memory_size;

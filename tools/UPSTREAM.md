@@ -1,6 +1,6 @@
 # Bundled tools and MCP coverage, 2026-12-17
 
-Skipper 0.5.0 keeps 41 MCP names. This review compares user-facing actions and
+Skipper 0.5.1 keeps 42 MCP names. This review compares user-facing actions and
 options with the default GitHub branches. The repositories below had no newer
 tagged release. Recheck the refs before a future update. Internal Rust and
 Python helpers, third-party packages pinned in Cargo.lock, and system programs
@@ -11,7 +11,7 @@ such as GDB and SQL*Plus are outside the bundled CLI inventory.
 | [RICO2](https://github.com/ora600pl/rico2/tree/a6c34bc464a38a67130a16c7a4af61a13036dabc) | `a6c34bc` | `rico2` delegates the full command language to the upstream dispatcher. Four typed workflows cover common operations. |
 | [RICO3](https://github.com/ora600pl/rico3/tree/5c12db1a3243be8e2b168bdde3dc514adf7993da) | 0.2.0, `5c12db1` | `rico3` covers all six actions, all eight redo options, parallelism and native JSON parameter files. |
 | [FOCS_FILE](https://github.com/ora600pl/focs_file/tree/3d3562c2f8f3960296e8a76ef79567e9c497ee7f) | 0.1.0, `3d3562c` | `focs_file` maps all five search inputs. |
-| [FOCS_VM](https://github.com/ora600pl/focs_vm/tree/e74abebbb8ea0c409497f7982bf8924c017b02ec) | 0.1.0, `e74abeb` | `focs_vm` covers the six search inputs for mapped SysV segments. Continuous observation and process-memory writes remain CLI-only. |
+| [FOCS_VM](https://github.com/ora600pl/focs_vm/tree/e74abebbb8ea0c409497f7982bf8924c017b02ec) | 0.1.0, `e74abeb` plus local bounded-watch extension | `focs_vm` covers the six search inputs. `focs_vm_watch` reports byte changes within an Oracle SysV SGA range and a fixed duration. The original unbounded text watch and process-memory writes remain CLI-only. |
 | [PUN](https://github.com/ora600pl/pun/tree/92d4b64d78e06a9654a02a1a1e7031c2cc89710e) | 0.2.0, `92d4b64` | `oracle_plsql_unwrap` supports file or inline input, inspection, best effort, renaming, source return and managed file export. The result includes `pun_version`. |
 
 The separately maintained `elf_address_report` directory remains a standalone

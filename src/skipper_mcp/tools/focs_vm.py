@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import signal
@@ -182,6 +183,55 @@ def search(arguments):
     return header + output
 
 
+def watch(arguments):
+    try:
+        pid = int(arguments["pid"])
+        address_input = arguments["address"]
+        address = int(address_input, 0) if isinstance(address_input, str) else int(address_input)
+        length = int(arguments["length"])
+        seconds = int(arguments["duration_seconds"])
+        interval = int(arguments.get("interval_ms", 500))
+        max_events = int(arguments.get("max_events", 32))
+        max_change_bytes = int(arguments.get("max_change_bytes", 64))
+    except (KeyError, TypeError, ValueError):
+        raise ToolError("pid, address, length and duration_seconds are required integers")
+    bounds = (
+        ("pid", pid, 1, 2**31 - 1),
+        ("address", address, 1, 2**64 - 1),
+        ("length", length, 1, 65536),
+        ("duration_seconds", seconds, 1, 300),
+        ("interval_ms", interval, 50, 5000),
+        ("max_events", max_events, 1, 32),
+        ("max_change_bytes", max_change_bytes, 1, 256),
+    )
+    for name, value, minimum, maximum in bounds:
+        if isinstance(value, bool) or not minimum <= value <= maximum:
+            raise ToolError("{0} must be between {1} and {2}".format(name, minimum, maximum))
+    if address + length > 2**64:
+        raise ToolError("watch address range overflows 64 bits")
+
+    command = [
+        _binary_path(), "--pid", str(pid), "--watch", str(address),
+        "--watch-length", str(length), "--watch-seconds", str(seconds),
+        "--watch-interval-ms", str(interval), "--watch-max-events", str(max_events),
+        "--watch-max-change-bytes", str(max_change_bytes),
+    ]
+    if os.environ.get("SKIPPER_FOCS_USE_SUDO", "").lower() in ("1", "true", "yes"):
+        command = ["sudo", "-n"] + command
+    output = _run(command, seconds + 10, 1048576)
+    try:
+        records = [json.loads(line) for line in output.splitlines()]
+    except ValueError:
+        raise ToolError("focs_vm returned an invalid bounded-watch report")
+    if not records or records[-1].get("type") != "summary":
+        raise ToolError("focs_vm did not complete the bounded watch")
+    return json.dumps({
+        "pid": pid, "address": "0x{0:x}".format(address), "length": length,
+        "duration_seconds": seconds, "interval_ms": interval,
+        "events": records[:-1], "summary": records[-1],
+    }, indent=2)
+
+
 def register(registry):
     registry.register(
         "focs_vm",
@@ -209,4 +259,30 @@ def register(registry):
             "additionalProperties": False,
         },
         search,
+    )
+    registry.register(
+        "focs_vm_watch",
+        "Sample a selected Oracle SGA byte range with FOCS_VM for a bounded time. "
+        "Return changed byte offsets and their before/after hex values. The entire range "
+        "must fit in one writable SysV mapping of an Oracle server process. "
+        "Sampling may miss changes that occur and revert between samples. "
+        "The report identifies an SGA mapping, not its buffer-cache or shared-pool subregion.",
+        {
+            "type": "object",
+            "properties": {
+                "pid": {"type": "integer", "minimum": 1, "description": "Oracle process PID mapping the SGA"},
+                "address": {"oneOf": [{"type": "integer", "minimum": 1}, {"type": "string"}],
+                            "description": "Start virtual address, decimal integer or 0x-prefixed hex string"},
+                "length": {"type": "integer", "minimum": 1, "maximum": 65536,
+                           "description": "Number of bytes to sample within one SGA mapping"},
+                "duration_seconds": {"type": "integer", "minimum": 1, "maximum": 300},
+                "interval_ms": {"type": "integer", "minimum": 50, "maximum": 5000, "default": 500},
+                "max_events": {"type": "integer", "minimum": 1, "maximum": 32, "default": 32},
+                "max_change_bytes": {"type": "integer", "minimum": 1, "maximum": 256, "default": 64,
+                                     "description": "Changed bytes with before/after values per event; omitted count is reported"},
+            },
+            "required": ["pid", "address", "length", "duration_seconds"],
+            "additionalProperties": False,
+        },
+        watch,
     )

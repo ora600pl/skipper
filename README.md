@@ -336,7 +336,7 @@ The MCP `tools/list` response is the authoritative description of every argument
 See the [verified upstream revisions and CLI coverage](tools/UPSTREAM.md).
 Both `focs_file` and `focs_vm` take a UTF-8 or hex `pattern` and a preview size
 in bytes. Set `buffer` to 0 for offsets without file or memory contents.
-The FOCS_VM adapter exposes SysV search only.
+FOCS_VM also provides a time-bounded byte-change watch for an Oracle SGA range.
 
 ### Compare Oracle ELF builds and diagnose error stacks
 
@@ -878,6 +878,29 @@ For a byte pattern, use hexadecimal tokens:
 If `memory_size` is omitted, Skipper selects the largest SysV shared-memory
 segment mapped by the process. A human-readable value such as `6G` is matched to
 the nearest actual mapped size; a plain integer is treated as an exact byte count.
+
+To observe changes at a known SGA virtual address, call `focs_vm_watch`:
+
+```json
+{
+  "pid": 4041,
+  "address": "0x101000000",
+  "length": 8192,
+  "duration_seconds": 10,
+  "interval_ms": 500,
+  "max_events": 32,
+  "max_change_bytes": 64
+}
+```
+
+Each event includes its elapsed time, the number of changed bytes, and the
+offset, old hex value and new hex value of each reported byte. `omitted_bytes`
+shows when more bytes changed in one sample than `max_change_bytes` allows.
+The summary reports the sample count and whether `max_events` ended observation
+early. The selected range must fit within one writable SysV mapping of an Oracle
+server process. This verifies SGA membership, while identifying a particular
+buffer cache or shared pool object still requires Oracle-specific address
+evidence. Changes that occur and revert between samples cannot be observed.
 
 ### Search an Oracle file
 

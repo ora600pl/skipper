@@ -65,12 +65,16 @@ class Coverage(unittest.TestCase):
         for tool in ("focs_file", "focs_vm"):
             options = rust_fields((ROOT / tool / "src/main.rs").read_text(), "Args")
             props = self.props[tool]
-            cli_only = {"watch", "write_offset", "write_string", "write_hex", "write_preview"} if tool == "focs_vm" else set()
+            cli_only = {"watch", "watch_length", "watch_seconds", "watch_interval_ms",
+                        "watch_max_events", "watch_max_change_bytes", "write_offset",
+                        "write_string", "write_hex", "write_preview"} if tool == "focs_vm" else set()
             self.assertTrue(cli_only.isdisjoint(props))
             self.assertEqual(options - cli_only, {"buffer", "parallel", "hex_pattern", "string_pattern"} |
                              ({"file_name"} if tool == "focs_file" else {"pid", "memory_size"}))
             self.assertTrue({"pattern", "pattern_type", "buffer", "parallel"} <= props.keys())
             self.assertEqual(props["buffer"]["minimum"], 0)
+        self.assertTrue({"pid", "address", "length", "duration_seconds", "interval_ms",
+                         "max_events", "max_change_bytes"} <= self.props["focs_vm_watch"].keys())
 
     def unwrap(self, **args):
         return json.loads(self.registry.call("oracle_plsql_unwrap", args))
